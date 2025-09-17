@@ -1,0 +1,155 @@
+### import library ###
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.optim import Adam
+import os
+import yaml
+import argparse
+from model.main_model import ResShift
+from model.main_model import EMA
+from model.denoising_model_small import ConditionalModel
+from utils.dataloader import get_loader, test_dataset, get_dataset_filelist
+from utils.generate_index import generate
+import numpy as np
+from tqdm import tqdm
+from torchinfo import summary
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import math
+
+os.environ['CUDA_VISIBLE_DEVICES'] = '0'
+############################################
+def train(model, config, train_loader, device, valid_loader=None, valid_epoch_interval=5, foldername=""):
+    optimizer = Adam(model.parameters(), lr=config["lr"])
+    ema = EMA(0.99)
+    ema.register(model)
+
+    if foldername != "":
+        output_path = foldername + "/DiSR-ECG.pth"
+        final_path = foldername + "/final.pth"
+
+    scheduler_type = config.get("scheduler", "cosine").lower()
+
+    lr_scheduler = torch.optim.lr_scheduler.StepLR(
+        optimizer, step_size=150, gamma=.1
+    )
+    
+    alpha_target = config.get("alpha_target", 0.02) 
+    warmup_epochs = config.get("warmup_epochs", 3)
+    sched_mode    = config.get("curriculum_mode", "cosine")
+    steps_per_epoch    = len(train_loader)
+    total_warmup_steps = warmup_epochs * steps_per_epoch
+
+    best_valid_loss = 1e10
+    train_losses = []
+    val_losses = []
+    
+    for epoch_no in range(config["epochs"]):
+        avg_loss = 0
+        model.train()
+        
+        with tqdm(train_loader) as it:
+            for batch_no, (noisy_batch, clean_batch) in enumerate(it, start=1):
+                clean_batch, noisy_batch = clean_batch.to(device), noisy_batch.to(device)
+                
+                optimizer.zero_grad()
+                
+                loss = model(clean_batch, noisy_batch)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                avg_loss += loss.item()
+
+                ema.update(model)
+
+                it.set_postfix(
+                    ordered_dict={
+                        "avg_epoch_loss": avg_loss / batch_no,
+                        "epoch": epoch_no,
+                    },
+                    refresh=True,
+                )
+            avg_epoch_train_loss = avg_loss / batch_no
+            train_losses.append(avg_epoch_train_loss)
+            lr_scheduler.step()
+            
+        if valid_loader is not None and (epoch_no + 1) % valid_epoch_interval == 0:
+            model.eval()
+            avg_loss_valid = 0
+            with torch.no_grad():
+                with tqdm(valid_loader) as it:
+                    for batch_no, (noisy_batch, clean_batch, _) in enumerate(it, start=1):
+                        clean_batch, noisy_batch = clean_batch.to(device), noisy_batch.to(device)
+                       
+                        loss = model(clean_batch, noisy_batch)
+                    
+                        avg_loss_valid += loss.item()
+                        it.set_postfix(
+                            ordered_dict={
+                                "valid_avg_epoch_loss": avg_loss_valid / batch_no,
+                                "epoch": epoch_no,
+                            },
+                            refresh=True,
+                        )
+            avg_val_loss = avg_loss_valid / batch_no
+            val_losses.append(avg_val_loss)
+
+            if best_valid_loss > avg_loss_valid/batch_no:
+                best_valid_loss = avg_loss_valid/batch_no
+                print("\n best loss is updated to ",avg_loss_valid / batch_no,"at", epoch_no,)
+                
+                if foldername != "":
+                    torch.save(model.state_dict(), output_path)
+    
+    torch.save(model.state_dict(), final_path)  
+    # ---------- Plotting Loss Curve ----------
+    if len(val_losses) > 0:
+        plt.figure()
+        plt.plot(train_losses, label="Train Loss")
+        plt.plot(np.arange(valid_epoch_interval-1, len(train_losses), valid_epoch_interval), val_losses, label="Validation Loss")
+        plt.xlabel("Epoch")
+        plt.ylabel("Loss")
+        plt.title("Training and Validation Loss Curve")
+        plt.grid(True)
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig('./iteration_loss.png', transparent=False, bbox_inches='tight', pad_inches=0.3)
+        plt.close()   
+####################################################################################################################################
+
+if __name__ == '__main__':
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    path = "config/base.yaml"
+    with open(path, "r") as f:
+        config = yaml.safe_load(f)
+    opt = config["train"]
+    # ---- build models ----
+    base_model = ConditionalModel(config['train']['feats']).to(device)
+    model = ResShift(base_model, config, device)
+    
+    # ---- summary ---- 
+    x = torch.randn(1, 12, 5000).to(device)
+    y = torch.randn(1, 12, 5000).to(device)
+
+    summary(model, input_data=(x, y))
+
+    best = 0
+    params = model.parameters()
+
+    if opt['regenerate_index']:
+        generate(opt)
+    mode = 'train'
+    training_indexes, validation_indexes = get_dataset_filelist(opt, mode)
+
+    train_loader = get_loader(training_indexes, opt)
+    total_step = len(train_loader)
+
+    valid_dataset = test_dataset(validation_indexes, opt)
+    valid_loader = torch.utils.data.DataLoader(valid_dataset, batch_size=opt['batch_size'], shuffle=False)
+
+    print("#"*20, "Start Training", "#"*20)
+    train(model, opt, train_loader, device, 
+          valid_loader=valid_loader, valid_epoch_interval=1, foldername=opt['train_save'])

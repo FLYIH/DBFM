@@ -1,0 +1,34 @@
+
+#type: args
+
+train:
+  feats: 80
+  epochs: 400
+  batch_size: 16
+  lr: 1.0e-4
+  in_channels: 12
+  signal_length: 5000
+  sample_rate: 500
+  downsample_rate: 10
+  regenerate_index: False
+  loss: "l1_sisdr"
+  train_save: ./model_pth/
+  dataset_dir: /data/member1/user_fanyi000/ptbxl/
+  noise_dir: /data/member1/user_fanyi000/nstdb/
+  ecg_dataset_dir: /data/member1/user_fanyi000/ecg/
+  input_training_file: /home/fanyi000/DiSR-ECG/dataset_index/train.txt
+  input_validation_file: /home/fanyi000/DiSR-ECG/dataset_index/val.txt
+  input_testing_file: /home/fanyi000/DiSR-ECG/dataset_index/test.txt
+  input_ecg_testing_file: /home/fanyi000/DiSR-ECG/dataset_index/ecg_test.txt
+  pth_path: /home/fanyi000/DiSR-ECG/model_pth/DiSR-ECG.pth
+  mode: test
+diffusion:
+  num_steps: 15
+  schedule: "geometric"
+  eta_min: 1e-4
+  eta_max: 0.999
+  p: 0.3
+  kappa_min: 0.5
+  kappa_max: 2.0
+  kappa_schedule: "linear"
+  signal_scale: 1.0
