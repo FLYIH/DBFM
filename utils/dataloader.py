@@ -9,6 +9,8 @@ from scipy.signal import resample
 from scipy.interpolate import interp1d
 import scipy.signal as signal
 from copy import deepcopy
+import h5py
+from scipy.signal import resample_poly
 rd.seed(0)
 
 def linear_interpolate(signal, target_len):
@@ -32,6 +34,7 @@ class PTB_XLDataset(data.Dataset):
         self.signals = training_indexes
         self.target_len = opt['signal_length']
         self.down_sample = opt['downsample_rate']
+        self.lr_len = 5000 // self.down_sample
         self.mix_csv = pd.read_csv(opt['noise_dir']+'info.csv')
         # Get the filename column in info.csv as a list
         self.csv_filename = self.mix_csv.filename.to_list()
@@ -45,7 +48,8 @@ class PTB_XLDataset(data.Dataset):
             #downsample the noise from 360Hz to 50Hz
             down_length = (noise_wave.shape[0]*350) // 360
             noise_wave = resample(noise_wave, down_length, axis=0)
-            down_fs = 350 // 50
+            # down_fs = 350 // 50
+            down_fs = 350 // (self.lr_len // 10)
             noise_down = noise_wave[::down_fs]
             self.noise[noise] = noise_down
         self.size = len(self.signals)
@@ -135,11 +139,12 @@ def get_loader(training_indexes, opt, shuffle=True, num_workers=12, pin_memory=T
     return data_loader
 
 class test_dataset:
-    def __init__(self, validation_indexes, opt):
+    def __init__(self, validation_indexes, opt, mode):
         self.signals = validation_indexes
         self.target_len = opt['signal_length']
         self.down_sample = opt['downsample_rate']
-        self.mix_csv = pd.read_csv(opt['noise_dir']+'info.csv')
+        csv_name = 'info.csv' if mode == 'train' else f'info_{mode}.csv'
+        self.mix_csv = pd.read_csv(opt['noise_dir']+csv_name)
         # Get the filename column in info.csv as a list
         self.csv_filename = self.mix_csv.filename.to_list()
         # Initialize the self.noise dictionary with three noise arrays
@@ -150,7 +155,9 @@ class test_dataset:
             noise_wave, _ = wfdb.rdsamp(noise_path)
             noise_wave = np.array(noise_wave, dtype=np.float32)
             #downsample the noise from 360Hz to 50Hz
-            down_fs = (360//50)
+            down_length = (noise_wave.shape[0]*350) // 360
+            noise_wave = resample(noise_wave, down_length, axis=0)
+            down_fs = 350 // (self.target_len // self.down_sample // 10)
             noise_down = noise_wave[::down_fs]
             self.noise[noise] = noise_down
         self.size = len(self.signals)
@@ -158,9 +165,18 @@ class test_dataset:
     def __len__(self):
         return len(self.signals)
     def __getitem__(self, index):
-        filename = self.signals[index].split('/')[-1].split('_')[0]
-        index_filename = self.csv_filename.index(int(filename))
-        
+        raw = self.signals[index].split('/')[-1]  # "00009_hr" or "A0486" or "JS00029"
+
+        if '_' in raw:          # PTB-XL
+            filename = str(int(raw.split('_')[0]))           # 9
+        elif raw.startswith('A'):  # CPSC
+            filename = raw                              # "A0486"
+        elif raw.startswith('JS'):  # Chapman
+            filename = raw                              # "JS00029"
+
+        lookup = int(filename) if filename.isdigit() else filename
+        index_filename = self.csv_filename.index(lookup)
+
         lr_noise_type = self.mix_csv.noise_type.to_list()[index_filename]
         noise_ch = self.mix_csv.noise_channel.to_list()[index_filename]
         noise_snr = self.mix_csv.SNR.to_list()[index_filename]
@@ -234,10 +250,192 @@ class ecg_test_dataset:
 
         interp_signal = linear_interpolate(ds_signal, self.target_len)
 
-        cond = torch.transpose(torch.FloatTensor(interp_signal), 0, 1)  # (12, 5000)
-        target = torch.transpose(torch.FloatTensor(hr_signal), 0, 1)    # (12, 5000)
+        cond = torch.transpose(torch.FloatTensor(interp_signal), 0, 1)[:12]  # (12, 5000)
+        target = torch.transpose(torch.FloatTensor(hr_signal), 0, 1)[:12]    # (12, 5000)
 
         return cond, target, filename
+
+class test_CODE_dataset:
+    def __init__(self, h5_path, opt, first_exams_df):
+        self.h5_path = h5_path
+        with h5py.File(self.h5_path, 'r') as f:
+            all_exam_ids = np.array(f['exam_id'])
+
+        # only the first exam part
+        basename = os.path.basename(h5_path)
+        valid_ids = set(
+            first_exams_df[first_exams_df['trace_file'] == basename]['exam_id'].values
+        )
+        self.indices = [i for i, eid in enumerate(all_exam_ids) if eid in valid_ids]
+        self.exam_ids = [all_exam_ids[i] for i in self.indices]
+        # end
+
+        self.src_fs = 400
+        self.hr_fs = 500
+        self.downsample_rate = opt['downsample_rate']
+
+        self.index = 0
+        # self.size = self.tracings.shape[0]
+        self.size = len(self.indices)
+
+        self.hr_len = 5000
+        self.lr_len = 5000 // self.downsample_rate
+
+    def __len__(self):
+        return self.size
+
+    def center_crop_or_pad(self, x, target_len):
+        T = x.shape[0]
+
+        if T > target_len:
+            start = (T - target_len) // 2
+            return x[start:start + target_len]
+
+        if T < target_len:
+            diff = target_len - T
+            left = diff // 2
+            right = diff - left
+            return np.pad(x, ((left, right), (0, 0)), mode='constant')
+
+        return x
+
+    def __getitem__(self, index):
+        hdf5_idx = self.indices[index]
+        exam_id = self.exam_ids[index]
+        with h5py.File(self.h5_path, 'r') as f:
+            sig = np.array(f['tracings'][hdf5_idx], dtype=np.float32)
+
+        # 建議先確認 shape
+        if sig.ndim != 2:
+            raise ValueError(f"Unexpected signal shape: {sig.shape}")
+        if sig.shape[1] != 12 and sig.shape[0] == 12:
+            sig = sig.T
+
+        sig = butter_bandpass_filter(sig, lowcut=1, highcut=45, fs=self.src_fs, order=2)
+
+        # 400 -> 500
+        hr_signal = resample_poly(sig, up=5, down=4, axis=0)   # (5120, 12)
+        hr_signal = self.center_crop_or_pad(hr_signal, self.hr_len)  # (5000, 12)
+
+        ds_signal = hr_signal[::self.downsample_rate]   # (500, 12) if rate=10
+        # ds_signal = self.center_crop_or_pad(ds_signal, self.lr_len)
+
+        interp_signal = linear_interpolate(ds_signal, self.hr_len)   # (5000, 12)
+
+        cond_tensor = torch.transpose(torch.FloatTensor(interp_signal), 0, 1) # (1, 12, 5000)
+        hr_tensor   = torch.transpose(torch.FloatTensor(hr_signal), 0, 1)      # (1, 12, 5000)
+
+        return cond_tensor, hr_tensor, str(exam_id)
+
+class test_CODE_noisy_dataset:
+    def __init__(self, h5_path, opt, first_exams_df, noise_index_csv):
+        self.h5_path = h5_path
+        self.src_fs = 400
+        self.hr_fs  = 500
+        self.downsample_rate = opt['downsample_rate']
+        self.hr_len = 5000
+        self.lr_len = 5000 // self.downsample_rate
+
+        # ── 讀 hdf5，篩出此 part 的 first exam ─────────────────────────────
+        with h5py.File(self.h5_path, 'r') as f:
+            all_exam_ids = np.array(f['exam_id'])
+
+        basename = os.path.basename(h5_path)   # "exams_part0.hdf5"
+        valid_ids = set(
+            first_exams_df[first_exams_df['trace_file'] == basename]['exam_id'].values
+        )
+        self.indices  = [i for i, eid in enumerate(all_exam_ids) if eid in valid_ids]
+        self.exam_ids = [all_exam_ids[i] for i in self.indices]
+        self.size     = len(self.indices)
+
+        # ── 讀 noise index CSV，只保留此 part 的資料 ────────────────────────
+        noise_df = pd.read_csv(noise_index_csv)
+        self.noise_df = noise_df[noise_df['trace_file'] == basename].set_index('exam_id')
+
+        # ── 預載 NSTDB 噪聲 ─────────────────────────────────────────────────
+        noise_dir  = opt['noise_dir']
+        noise_types = ['bw', 'em', 'ma']
+        self.noise = {}
+        for nt in noise_types:
+            noise_wave, _ = wfdb.rdsamp(os.path.join(noise_dir, nt))
+            noise_wave = np.array(noise_wave, dtype=np.float32)
+            # 360Hz → 350Hz（與其他 dataset 的降採樣方式保持一致）
+            down_length = (noise_wave.shape[0] * 350) // 360
+            noise_wave  = resample(noise_wave, down_length, axis=0)
+            down_fs     = 350 // (self.lr_len // 10)
+            self.noise[nt] = noise_wave[::down_fs]
+
+        self.index = 0
+
+    def __len__(self):
+        return self.size
+
+    def center_crop_or_pad(self, x, target_len):
+        """兩端對稱 crop / pad，與 clean dataset 一致。"""
+        T = x.shape[0]
+        if T > target_len:
+            start = (T - target_len) // 2
+            return x[start:start + target_len]
+        if T < target_len:
+            diff  = target_len - T
+            left  = diff // 2
+            right = diff - left
+            return np.pad(x, ((left, right), (0, 0)), mode='constant')
+        return x
+
+    def __getitem__(self, index):
+        hdf5_idx = self.indices[index]
+        exam_id  = int(self.exam_ids[index])
+
+        # ── 讀原始訊號 ───────────────────────────────────────────────────────
+        with h5py.File(self.h5_path, 'r') as f:
+            sig = np.array(f['tracings'][hdf5_idx], dtype=np.float32)
+
+        if sig.ndim != 2:
+            raise ValueError(f"Unexpected signal shape: {sig.shape}")
+        if sig.shape[1] != 12 and sig.shape[0] == 12:
+            sig = sig.T
+
+        sig = butter_bandpass_filter(sig, lowcut=1, highcut=45, fs=self.src_fs, order=2)
+
+        # ── 400Hz → 500Hz → crop/pad 到 5000 點 ────────────────────────────
+        hr_signal = resample_poly(sig, up=5, down=4, axis=0)        # (5120, 12)
+        hr_signal = self.center_crop_or_pad(hr_signal, self.hr_len) # (5000, 12)
+
+        # ── 降採樣 ───────────────────────────────────────────────────────────
+        ds_signal = hr_signal[::self.downsample_rate]               # (500, 12) if rate=10
+
+        # ── 查 noise 參數 ────────────────────────────────────────────────────
+        if exam_id not in self.noise_df.index:
+            raise KeyError(f"exam_id {exam_id} 不在 noise index CSV 中")
+
+        noise_row  = self.noise_df.loc[exam_id]
+        noise_type = noise_row['noise_type']       # "bw" / "ma" / "em"
+        noise_ch   = int(noise_row['noise_channel'])
+        noise_snr  = float(noise_row['SNR'])
+
+        ns_signal = deepcopy(ds_signal)
+        noise_arr = self.noise[noise_type]
+
+        max_start = noise_arr.shape[0] - self.lr_len
+        start     = rd.randint(0, max_start)
+        noise_seg = noise_arr[start:start + self.lr_len]   # (lr_len, 2)
+
+        for i in range(12):
+            y_clean_pw = np.dot(ds_signal[:, i], ds_signal[:, i])       # Σxi²
+            y_noise_pw = np.dot(noise_seg[:, noise_ch], noise_seg[:, noise_ch])  # Σni²
+            scalar     = np.sqrt(y_clean_pw / ((10.0 ** (noise_snr / 10.0)) * y_noise_pw))
+            ns_signal[:, i] = ds_signal[:, i] + scalar * noise_seg[:, noise_ch]
+
+        # ── 轉 tensor ────────────────────────────────────────────────────────
+
+        interp_signal = linear_interpolate(ns_signal, self.hr_len)   # (5000, 12)
+
+        ns_tensor = torch.transpose(torch.FloatTensor(interp_signal), 0, 1)  # (12, lr_len)
+        hr_tensor = torch.transpose(torch.FloatTensor(hr_signal), 0, 1)  # (12, 5000)
+
+        return ns_tensor, hr_tensor, str(exam_id)
+
 
 # Get index from 'train.txt', 'val.txt', and 'test.txt'
 def get_dataset_filelist(opt, mode):
@@ -251,12 +449,20 @@ def get_dataset_filelist(opt, mode):
             validation_indexes = [x for x in fi.read().split('\n') if len(x) > 0]
         
         return training_indexes, validation_indexes
-    elif mode == 'test':
+    elif mode == 'test_clean' or mode == 'ptbxl':
         with open(opt['input_testing_file'], 'r', encoding='utf-8') as fi:
             testing_indexes = [x for x in fi.read().split('\n') if len(x) > 0]
-    
-    elif mode == 'test_ecg':
+        return testing_indexes
+    elif mode == 'test_ecg' or mode == 'chapman':
         with open(opt['input_ecg_testing_file'], 'r', encoding='utf-8') as fi:
+            testing_indexes = [x for x in fi.read().split('\n') if len(x) > 0]
+        return testing_indexes
+    elif mode == 'test_cpsc' or mode == 'cpsc':
+        with open(opt['input_cpsc_testing_file'], 'r', encoding='utf-8') as fi:
+            testing_indexes = [x for x in fi.read().split('\n') if len(x) > 0]
+        return testing_indexes
+    elif mode == 'test_code':
+        with open(opt['input_code_testing_file'], 'r', encoding='utf-8') as fi:
             testing_indexes = [x for x in fi.read().split('\n') if len(x) > 0]
         return testing_indexes
 

@@ -17,3 +17,7 @@ sr_figure/
 .vscode/
 .idea/
 .DS_Store
+
+model_pth/
+
+flow_matching/

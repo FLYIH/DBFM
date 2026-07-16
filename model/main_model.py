@@ -1,30 +1,17 @@
-import numpy as np
+import os
+import sys
 import torch
 import torch.nn.functional as F
-import torch
 import torch.nn as nn
-import torch.optim as optim
-from functools import partial
-from tqdm import tqdm
 from inspect import isfunction
-import torchaudio
-from torchaudio.transforms import Spectrogram
-from utils.loss_function import SI_SDR_LOSS
 
-def structure_loss(config, pred, gt):
-    t = config.get("train", config)
-    loss_type = t.get("loss", "mse")
+# vendored copy of https://github.com/facebookresearch/flow_matching lives in FM/flow_matching
+_FLOW_MATCHING_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "flow_matching")
+if _FLOW_MATCHING_ROOT not in sys.path:
+    sys.path.insert(0, _FLOW_MATCHING_ROOT)
+from flow_matching.path import CondOTProbPath
 
-    if loss_type == "l1_sisdr":
-        l1 = F.l1_loss(pred, gt)
-        sisdr = SI_SDR_LOSS(pred, gt)
-        return l1 + 0.02 * sisdr
-    
-    if loss_type == "l1":
-        return F.l1_loss(pred, gt)
 
-    raise ValueError(f"Unknown loss type: {loss_type}")
-    
 #####################################################################
 def exists(x):
     return x is not None
@@ -34,153 +21,77 @@ def default(val, d):
         return val
     return d() if isfunction(d) else d
 
-class ResShift(nn.Module):
+class FlowMatching(nn.Module):
+    """Conditional rectified-flow (conditional-OT flow matching) for ECG restoration.
+
+    Straight-line conditional-OT path between a noisy version of the condition
+    and the clean signal:
+        X_0 (source) = y0 + sigma_min * noise
+        X_1 (target) = x0
+        X_t = (1 - t) * X_0 + t * X_1,  t in [0, 1]
+    The base_model predicts the velocity dX_t/dt directly (standard flow_matching
+    convention, e.g. CondOTProbPath's own docstring example: mse_loss(path_sample.dx_t,
+    model(x_t, t))), and Euler-integrates it at sampling time.
+    """
     def __init__(self, base_model, config, device, conditional=True):
         super().__init__()
         self.device = device
         self.model = base_model
         self.config = config
-        self.device = device
         self.conditional = conditional
-        
+
         config_diff = config["diffusion"]
-        
+
         self.num_steps = config_diff["num_steps"]
-        
-        self.set_new_noise_schedule(config_diff, device)
+        # noise scale used to build the source distribution X_0 = y0 + sigma_min * noise
+        self.sigma_min = float(config_diff.get("sigma_min", 0.0))
 
-        self.signal_scale = config_diff.get("signal_scale", 1.0)
+        self.path = CondOTProbPath()
 
-        self.eta_schedule, self.alpha_schedule = self.get_eta_schedule(self.num_steps) 
-        
-    def get_eta_schedule(self, num_steps, eta_min=1e-4, eta_max=1.0, schedule="linear", p=0.8):
+    def flow_matching_q_sample(self, x0, y0, t, noise=None):
         """
-        Returns eta_schedule[t] for t = 0 to num_steps
+        Forward process (conditional-OT path):
+        X_0 (source) = y0 + sigma_min * noise
+        X_1 (target) = x0
+        x0: clean HR
+        y0: degraded condition
+        t: [B] in [0, 1]
         """
-        if schedule == "geometric":
-            sqrt_eta_1 = np.sqrt(eta_min)
-            sqrt_eta_T = np.sqrt(eta_max)
+        noise = default(noise, lambda: torch.randn_like(x0))
+        x_source = y0 + self.sigma_min * noise
+        return self.path.sample(x_0=x_source, x_1=x0, t=t)
 
-            T = num_steps
-            b0 = np.exp((1 / (2 * (T - 1))) * np.log(eta_max / eta_min))
+    def flow_matching_p_losses(self, x0, y0, t=None, noise=None):
+        B, C, L = x0.shape
 
-            t_vals = np.arange(0, T)
-            beta_t = ((t_vals) / (T - 1)) ** p * (T - 1)
+        if t is None:
+            t = torch.rand(B, device=x0.device)
 
-            sqrt_eta_t = sqrt_eta_1 * b0 ** beta_t
-            eta_schedule = sqrt_eta_t ** 2
+        path_sample = self.flow_matching_q_sample(x0, y0, t, noise=noise)
 
-        elif schedule == "sigmoid":
-            ts = np.linspace(-6, 6, num_steps)
-            eta_schedule = eta_min + (eta_max - eta_min) * (1 / (1 + np.exp(-ts)))
-        elif schedule == "quad":
-            ts = np.linspace(0, 1, num_steps)
-            eta_schedule = eta_min + (eta_max - eta_min) * ts**2
-        elif schedule == "linear":
-            eta_schedule = np.linspace(eta_min, eta_max, num_steps)
-        elif schedule == "cosine":
-            ts = np.linspace(0, np.pi, num_steps)
-            eta_schedule = eta_min + (eta_max - eta_min) * (1 - np.cos(ts)) / 2
-        else:
-            raise NotImplementedError
-
-        alpha_schedule = np.diff(eta_schedule, prepend=0)
-        eta_tensor = torch.FloatTensor(eta_schedule)
-        alpha_tensor = torch.FloatTensor(alpha_schedule)
-        return eta_tensor.to(self.device), alpha_tensor.to(self.device)
-
-
-    def set_new_noise_schedule(self, config_diff, device):
-        self.eta_schedule, self.alpha_schedule = self.get_eta_schedule(
-            num_steps=config_diff["num_steps"],
-            eta_min=float(config_diff["eta_min"]),
-            eta_max=float(config_diff["eta_max"]),
-            schedule=config_diff["schedule"],
-            p=config_diff["p"]
-        )
-        self.kappa_schedule = self.get_kappa_schedule(
-            num_steps=config_diff["num_steps"],
-            kappa_min=float(config_diff["kappa_min"]),
-            kappa_max= float(config_diff["kappa_max"]),
-            schedule=config_diff["kappa_schedule"]
-        )
-
-    def get_kappa_schedule(self, num_steps, kappa_min=0.5, kappa_max=2.0, schedule="linear"):
-        if schedule == "linear":
-            return torch.linspace(kappa_min, kappa_max, num_steps).to(self.device)
-        elif schedule == "quad":
-            ts = np.linspace(0, 1, num_steps)
-            return torch.FloatTensor(kappa_min + (kappa_max - kappa_min) * ts**2).to(self.device)
-        elif schedule == "const":
-            return torch.full((num_steps,), kappa_min).to(self.device)
-
-    def resshift_compute_mu_xt(self, x_t, x0_pred, eta_t, eta_t_prev):
-        alpha_t = eta_t - eta_t_prev
-        mu_t = (eta_t_prev / (eta_t + 1e-8)) * x_t + (alpha_t / (eta_t + 1e-8)) * x0_pred
-        return mu_t
+        v_pred = self.model(path_sample.x_t, y0, t)
+        return F.mse_loss(v_pred, path_sample.dx_t)
 
     @torch.no_grad()
-    def resshift_p_sample(self, x_t, y0, eta_t, eta_t_prev, t):
-        x0_pred = self.model(x_t, y0, eta_t) + y0
-        mu_t = self.resshift_compute_mu_xt(x_t, x0_pred, eta_t, eta_t_prev)
-        kappa = self.kappa_schedule[t]
-        noise = torch.randn_like(x_t) * kappa * (eta_t_prev / eta_t * (eta_t - eta_t_prev)).sqrt()
-        return mu_t + noise
-
-    @torch.no_grad()
-    def resshift_sample_loop(self, y0):
-        B, C, L = y0.shape
-        eta_schedule, alpha_schedule = self.eta_schedule, self.alpha_schedule
-        eta_T = self.eta_schedule[-1]
-        kappa_T = self.kappa_schedule[-1]
-        x_t = y0 + kappa_T * (eta_T ** 0.5) * torch.randn_like(y0) * self.signal_scale # start from noisy LR
-        for t in reversed(range(1, self.num_steps)):
-            eta_t = eta_schedule[t]
-            eta_t_prev = eta_schedule[t - 1]
-            x_t = self.resshift_p_sample(x_t, y0, eta_t, eta_t_prev, t)
+    def flow_matching_sample_loop(self, y0):
+        x_t = y0 + self.sigma_min * torch.randn_like(y0)  # start from noisy condition at t=0
+        dt = 1.0 / self.num_steps
+        for i in range(self.num_steps):
+            t = torch.full((y0.size(0),), i * dt, device=y0.device)
+            v_pred = self.model(x_t, y0, t)
+            x_t = x_t + v_pred * dt
         return x_t
 
-        
     @torch.no_grad()
     def sample(self, y0):
-        return self.resshift_sample_loop(y0)
+        return self.flow_matching_sample_loop(y0)
 
     @torch.no_grad()
     def denoising(self, y0):
-        return self.resshift_sample_loop(y0)
-
-    def resshift_q_sample(self, x0, y0, eta_t, kappa=1.0, noise=None):
-        """
-        Forward process: x_t = x0 + eta_t * (y0 - x0) + kappa * sqrt(eta_t) * noise
-        x0: clean HR
-        y0: LR condition
-        eta_t: [B, 1] or scalar
-        """
-        noise = default(noise, lambda: torch.randn_like(x0))
-        residual = y0 - x0
-        if eta_t.dim() == 0:  # scalar
-            eta_t = eta_t.view(1, 1, 1).expand(x0.size(0), 1, 1)
-        elif eta_t.dim() == 2:  # [B, 1]
-            eta_t = eta_t.unsqueeze(-1)  # [B, 1, 1]
-        return x0 + eta_t * residual + kappa * (eta_t ** 0.5) * noise
-    
-    def resshift_p_losses(self, x0, y0, eta_t=None, kappa=1.0, noise=None):
-        B, C, L = x0.shape
-
-        if eta_t is None:
-          t = torch.randint(1, self.num_steps, (1,), device=x0.device).item()
-          eta_t = self.eta_schedule[t].expand(B, 1, 1) 
-          kappa = self.kappa_schedule[t]
-        else:
-          kappa = self.kappa_schedule[-1]
-
-        x_t = self.resshift_q_sample(x0, y0, eta_t, kappa=kappa, noise=noise)
-        
-        x0_pred = self.model(x_t, y0, eta_t) + y0
-        return structure_loss(self.config, x0_pred, x0)
+        return self.flow_matching_sample_loop(y0)
 
     def forward(self, x0, y0, *args, **kwargs):
-        return self.resshift_p_losses(x0, y0, *args, **kwargs)
+        return self.flow_matching_p_losses(x0, y0, *args, **kwargs)
     
     
 class EMA(object):

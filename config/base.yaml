@@ -11,24 +11,18 @@ train:
   sample_rate: 500
   downsample_rate: 10
   regenerate_index: False
-  loss: "l1_sisdr"
   train_save: ./model_pth/
   dataset_dir: /data/member1/user_fanyi000/ptbxl/
   noise_dir: /data/member1/user_fanyi000/nstdb/
   ecg_dataset_dir: /data/member1/user_fanyi000/ecg/
-  input_training_file: /home/fanyi000/DiSR-ECG/dataset_index/train.txt
-  input_validation_file: /home/fanyi000/DiSR-ECG/dataset_index/val.txt
-  input_testing_file: /home/fanyi000/DiSR-ECG/dataset_index/test.txt
-  input_ecg_testing_file: /home/fanyi000/DiSR-ECG/dataset_index/ecg_test.txt
-  pth_path: /home/fanyi000/DiSR-ECG/model_pth/DiSR-ECG.pth
-  mode: test
+  input_training_file: /home/fanyi000/FM/dataset_index/train.txt
+  input_validation_file: /home/fanyi000/FM/dataset_index/val.txt
+  input_testing_file: /home/fanyi000/FM/dataset_index/test.txt
+  input_ecg_testing_file: /home/fanyi000/FM/dataset_index/ecg_test.txt
+  input_cpsc_testing_file: /home/fanyi000/FM/dataset_index/cpsc_test.txt 
+  input_code_testing_file: /home/fanyi000/FM/dataset_index/code_test.txt 
+  pth_path: /home/fanyi000/FM/model_pth/FM1.pth
+  mode: ptbxl
 diffusion:
-  num_steps: 15
-  schedule: "geometric"
-  eta_min: 1e-4
-  eta_max: 0.999
-  p: 0.3
-  kappa_min: 0.5
-  kappa_max: 2.0
-  kappa_schedule: "linear"
-  signal_scale: 1.0
+  num_steps: 16       # number of Euler ODE steps used when sampling
+  sigma_min: 0.05     # noise scale added to y0 to form the flow's source distribution X_0

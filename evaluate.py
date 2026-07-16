@@ -1,4 +1,4 @@
-import os, csv
+import os, csv, argparse
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -34,25 +34,38 @@ def mean_std(x):
     x = np.asarray(x, dtype=float)
     return float(x.mean()), float(x.std(ddof=1))
 
+def candidate_ids(gt_path):
+    """Candidate ids a *_sr.npy could be saved under, most likely first.
+    Different inference runs have named PTB-XL outputs both with the original
+    zero-padded record id ("00009") and with the zero-stripped one that
+    dataloader.py's test_dataset currently produces ("9"), so try both.
+    """
+    raw = gt_path.split('/')[-1]
+    if '_' in raw:  # PTB-XL: "00009_hr"
+        padded = raw.split('_')[0]
+        stripped = str(int(padded))
+        return [stripped, padded] if stripped != padded else [stripped]
+    return [raw]  # CPSC "A0486", Chapman "JS00029" kept as-is
+
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--gt_index', type=str, default='./dataset_index/test.txt')
+    parser.add_argument('--pd_path', type=str, default='./sr_signal/')
+    parser.add_argument('--out_csv', type=str, default='./FM.csv')
+    args = parser.parse_args()
+
     ### path of testing signals and ground truth ###
-    gt_index = './dataset_index/test.txt'
-    pd_path = './sr_signal/'
-    out_csv = './DiSRECG.csv'
+    gt_index = args.gt_index
+    pd_path = args.pd_path
+    out_csv = args.out_csv
     ###############################################
     
-    ### find image with 'png' image and sorting ###
+    ### find ground truth entries and match each to its prediction by id ###
     with open(gt_index, 'r', encoding='utf-8') as fi:
         gt_name = [x for x in fi.read().split('\n') if len(x) > 0]
-    pd_name = [_ for _ in os.listdir(pd_path) if _.endswith('_sr.npy')]
     gt_name.sort()
-    pd_name.sort()
-    
-    gt_num = len(gt_name)
-    pd_num = len(pd_name)
-    assert gt_num == pd_num, f'The numbers of predicted images and ground truth signals do not match!!!'
     ################################################
-    
+
     average_mse   = 0
     average_rmse  = 0
     average_ssim  = 0
@@ -64,10 +77,19 @@ if __name__ == '__main__':
     mse_list, rmse_list, ssim_list = [], [], []
     snr_list, psnr_list, cos_list, mad_list = [], [], [], []
     rows = []
-    for i, name in enumerate(tqdm(gt_name, 'Evaluation', unit=' signal')):
+    missing = []
+    for name in tqdm(gt_name, 'Evaluation', unit=' signal'):
+        ids = candidate_ids(name)
+        pd_file = next((os.path.join(pd_path, f'{cid}_sr.npy') for cid in ids
+                         if os.path.exists(os.path.join(pd_path, f'{cid}_sr.npy'))), None)
+        sample_id = ids[0]
+        if pd_file is None:
+            missing.append(sample_id)
+            continue
+
         gt_sig, _ = wfdb.rdsamp(name)
         gt_sig = butter_bandpass_filter(data=gt_sig, lowcut=1, highcut=45, fs=500, order=2)
-        pd_sig = np.load(os.path.join(pd_path, pd_name[i]))
+        pd_sig = np.load(pd_file)
 
         gt_sig = gt_sig.flatten()
         pd_sig = pd_sig.flatten()
@@ -88,7 +110,6 @@ if __name__ == '__main__':
         psnr_list.append(psnr); cos_list.append(cos)
         mad_list.append(mad)
 
-        sample_id = os.path.splitext(pd_name[i])[0].replace('_sr', '')  # 例：xxx_sr.npy → xxx
         rows.append({
             "id": sample_id,
             "MSE": mse, "RMSE": rmse, "SSIM": ssim_val,
@@ -111,6 +132,9 @@ if __name__ == '__main__':
         "MAD":  mean_std(mad_list),
     }
 
-    
+    if missing:
+        print(f"Warning: {len(missing)}/{len(gt_name)} ground-truth samples had no matching prediction, skipped: {missing[:20]}{' ...' if len(missing) > 20 else ''}")
+    print(f"Evaluated {len(rows)}/{len(gt_name)} samples")
+
     for k, (m, s) in metrics.items():
-        print(f"{k}: mean={m:.6f}, std={s:.6f}")
+        print(f"{k}: {m:.6f}±{s:.6f}")

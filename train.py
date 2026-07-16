@@ -6,7 +6,7 @@ from torch.optim import Adam
 import os
 import yaml
 import argparse
-from model.main_model import ResShift
+from model.main_model import FlowMatching
 from model.main_model import EMA
 from model.denoising_model_small import ConditionalModel
 from utils.dataloader import get_loader, test_dataset, get_dataset_filelist
@@ -15,20 +15,17 @@ import numpy as np
 from tqdm import tqdm
 from torchinfo import summary
 import matplotlib
-matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import math
 
-os.environ['CUDA_VISIBLE_DEVICES'] = '0'
 ############################################
-def train(model, config, train_loader, device, valid_loader=None, valid_epoch_interval=5, foldername=""):
+def train(model, config, train_loader, device, valid_loader=None, valid_epoch_interval=5, foldername="", pth_name="FM1.pth"):
     optimizer = Adam(model.parameters(), lr=config["lr"])
     ema = EMA(0.99)
     ema.register(model)
 
     if foldername != "":
-        output_path = foldername + "/DiSR-ECG.pth"
-        final_path = foldername + "/final.pth"
+        output_path = os.path.join(foldername, pth_name)
 
     scheduler_type = config.get("scheduler", "cosine").lower()
 
@@ -103,23 +100,14 @@ def train(model, config, train_loader, device, valid_loader=None, valid_epoch_in
                 if foldername != "":
                     torch.save(model.state_dict(), output_path)
     
-    torch.save(model.state_dict(), final_path)  
-    # ---------- Plotting Loss Curve ----------
-    if len(val_losses) > 0:
-        plt.figure()
-        plt.plot(train_losses, label="Train Loss")
-        plt.plot(np.arange(valid_epoch_interval-1, len(train_losses), valid_epoch_interval), val_losses, label="Validation Loss")
-        plt.xlabel("Epoch")
-        plt.ylabel("Loss")
-        plt.title("Training and Validation Loss Curve")
-        plt.grid(True)
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig('./iteration_loss.png', transparent=False, bbox_inches='tight', pad_inches=0.3)
-        plt.close()   
-####################################################################################################################################
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--gpu', type=str, default='5', help='CUDA_VISIBLE_DEVICES')
+    parser.add_argument('--pth_name', type=str, default='FM1.pth', help='filename the trained checkpoint is saved as')
+    args = parser.parse_args()
+
+    os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     path = "config/base.yaml"
@@ -128,7 +116,7 @@ if __name__ == '__main__':
     opt = config["train"]
     # ---- build models ----
     base_model = ConditionalModel(config['train']['feats']).to(device)
-    model = ResShift(base_model, config, device)
+    model = FlowMatching(base_model, config, device)
     
     # ---- summary ---- 
     x = torch.randn(1, 12, 5000).to(device)
@@ -147,9 +135,9 @@ if __name__ == '__main__':
     train_loader = get_loader(training_indexes, opt)
     total_step = len(train_loader)
 
-    valid_dataset = test_dataset(validation_indexes, opt)
+    valid_dataset = test_dataset(validation_indexes, opt, mode)
     valid_loader = torch.utils.data.DataLoader(valid_dataset, batch_size=opt['batch_size'], shuffle=False)
 
     print("#"*20, "Start Training", "#"*20)
-    train(model, opt, train_loader, device, 
-          valid_loader=valid_loader, valid_epoch_interval=1, foldername=opt['train_save'])
+    train(model, opt, train_loader, device,
+          valid_loader=valid_loader, valid_epoch_interval=1, foldername=opt['train_save'], pth_name=args.pth_name)
