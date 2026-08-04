@@ -26,3 +26,9 @@ train:
 diffusion:
   num_steps: 16       # number of Euler ODE steps used when sampling
   sigma_min: 0.05     # noise scale added to y0 to form the flow's source distribution X_0
+  time_dist: uniform  # training-time t distribution: "uniform" or "lognorm"
+  lognorm_mu: 0.0      # mean of the underlying Gaussian, only used when time_dist=lognorm
+  lognorm_sigma: 1.0   # std of the underlying Gaussian, only used when time_dist=lognorm
+  loss_type: l1        # velocity loss: "mse" (FM-0, current baseline) or "l1" (FM-1)
+  component: none              # "none" | "trend" | "periodic" — decompose x0/y0 before flow matching
+  component_kernel_size: 51    # samples @ 500Hz (~100ms, ~QRS width); moving-average window for trend/periodic split
