@@ -37,8 +37,12 @@ if __name__ == '__main__':
     parser.add_argument('--self_correct', action='store_true', help='use self-correcting (x1_pred re-anchoring) sampler instead of the ODE solver')
     parser.add_argument('--component', type=str, default='none', choices=['none', 'trend', 'periodic'], help='decompose x0/y0 before flow matching')
     parser.add_argument('--component_kernel_size', type=int, default=51, help='moving-average window (samples) for trend/periodic split; must match training and, if set, --pth_path_2')
+    parser.add_argument('--use_itf', action='store_true', help='use learned residual refinement of y0 (simplified ITF); must match the checkpoint(s) being loaded')
+    parser.add_argument('--parameterization', type=str, default='velocity', choices=['velocity', 'x0'], help='must match the checkpoint(s) being loaded')
+    parser.add_argument('--t_eps', type=float, default=1e-3, help='must match training when --parameterization x0')
     parser.add_argument('--pth_path_2', type=str, default=None, help='second checkpoint to sum with --pth_path (e.g. the periodic branch when --pth_path/--component is the trend branch)')
     parser.add_argument('--component_2', type=str, default=None, choices=['none', 'trend', 'periodic'], help='component for --pth_path_2; required if --pth_path_2 is set, and must differ from --component')
+    parser.add_argument('--sigma_min_2', type=float, default=None, help='sigma_min for --pth_path_2, if it was trained with a different value than --sigma_min; defaults to --sigma_min when unset')
     # Inference
     parser.add_argument('--shots', type=int, default=10, help='number of shots for multi-shot ensemble')
     parser.add_argument('--batch_size', type=int, default=32, help='number of signals processed per GPU batch')
@@ -66,6 +70,9 @@ if __name__ == '__main__':
         'self_correct': opt.self_correct,
         'component': opt.component,
         'component_kernel_size': opt.component_kernel_size,
+        'use_itf': opt.use_itf,
+        'parameterization': opt.parameterization,
+        't_eps': opt.t_eps,
     }
 
     if opt.pth_path_2 is not None:
@@ -78,6 +85,8 @@ if __name__ == '__main__':
     model_2 = None
     if opt.pth_path_2 is not None:
         diff_cfg_2 = {**diff_cfg, 'component': opt.component_2}
+        if opt.sigma_min_2 is not None:
+            diff_cfg_2['sigma_min'] = opt.sigma_min_2
         model_2 = _load_flow_matching_model(opt.pth_path_2, opt.feats, diff_cfg_2, device)
 
     ### save_path ###
@@ -127,5 +136,5 @@ if __name__ == '__main__':
             existing_files.add(name)
             run_count += 1
     print('Finish inference process.')
-    print(f'本次新跑: {run_count}')
-    print(f'已存在跳過: {skip_count}')
+    print(f'New running: {run_count}')
+    print(f'Existing skipped: {skip_count}')

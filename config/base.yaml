@@ -32,3 +32,8 @@ diffusion:
   loss_type: l1        # velocity loss: "mse" (FM-0, current baseline) or "l1" (FM-1)
   component: none              # "none" | "trend" | "periodic" — decompose x0/y0 before flow matching
   component_kernel_size: 51    # samples @ 500Hz (~100ms, ~QRS width); moving-average window for trend/periodic split
+  use_itf: false                # learned residual refinement of y0 (simplified ITF), applied before component split
+  itf_channels: 12              # channel count for the ITFAlign module, should match train.in_channels
+  parameterization: velocity    # "velocity" (original behavior) | "x0" (ResShift-style x0 head + signal-domain loss)
+  t_eps: 1.0e-3                  # keeps t away from 1 so 1/(1-t) never blows up; only matters when parameterization=x0
+  sisdr_weight: 0.0              # weight on SI-SDR term in the x0-domain loss (0 = pure L1/MSE, matches other FM variants); only used when parameterization=x0. Set >0 (e.g. 0.01, mirrors ResShift's structure_loss) to test later as a separate ablation.

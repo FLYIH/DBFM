@@ -12,7 +12,7 @@ with open(path, "r") as f:
 opt = config["train"]
 test_indexes = get_dataset_filelist(opt, mode=opt['mode'])
 dataset = test_dataset(test_indexes, opt, opt['mode'])
-sr_folder = '../sr_signal/'
+sr_folder = '../sr_signal_resshift_trend_periodic/'
 save_fig_folder = '../sr_figure/'
 os.makedirs(save_fig_folder, exist_ok=True)
 

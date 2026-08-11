@@ -23,5 +23,7 @@ model_pth/
 flow_matching/
 RFMSR/
 sr_signal_l1/
+sr_signal_sigma_periodic02/
+sr_signal_sigma_trend005_periodic02/
 FM_l1.csv
 FM.csv

@@ -117,6 +117,11 @@ if __name__ == '__main__':
     parser.add_argument('--pth_name', type=str, default='FM1.pth', help='filename the trained checkpoint is saved as')
     parser.add_argument('--component', type=str, default=None, choices=['none', 'trend', 'periodic'], help='decompose x0/y0 before flow matching (overrides config/base.yaml)')
     parser.add_argument('--component_kernel_size', type=int, default=None, help='moving-average window (samples) for trend/periodic split (overrides config/base.yaml)')
+    parser.add_argument('--use_itf', action='store_true', help='use learned residual refinement of y0 (simplified ITF) before flow matching')
+    parser.add_argument('--parameterization', type=str, default=None, choices=[None, 'velocity', 'x0'], help='"velocity" (default) or "x0" (ResShift-style x0 head + signal-domain loss)')
+    parser.add_argument('--t_eps', type=float, default=None, help='keeps t away from 1 for parameterization=x0 (overrides config/base.yaml)')
+    parser.add_argument('--sisdr_weight', type=float, default=None, help='SI-SDR term weight for parameterization=x0 (overrides config/base.yaml)')
+    parser.add_argument('--sigma_min', type=float, default=None, help='noise scale added to y0 to form the flow source distribution X_0 (overrides config/base.yaml)')
     args = parser.parse_args()
 
     os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
@@ -129,6 +134,16 @@ if __name__ == '__main__':
         config['diffusion']['component'] = args.component
     if args.component_kernel_size is not None:
         config['diffusion']['component_kernel_size'] = args.component_kernel_size
+    if args.use_itf:
+        config['diffusion']['use_itf'] = True
+    if args.parameterization is not None:
+        config['diffusion']['parameterization'] = args.parameterization
+    if args.t_eps is not None:
+        config['diffusion']['t_eps'] = args.t_eps
+    if args.sisdr_weight is not None:
+        config['diffusion']['sisdr_weight'] = args.sisdr_weight
+    if args.sigma_min is not None:
+        config['diffusion']['sigma_min'] = args.sigma_min
     opt = config["train"]
     # ---- build models ----
     base_model = ConditionalModel(config['train']['feats']).to(device)

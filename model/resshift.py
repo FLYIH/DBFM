@@ -10,6 +10,7 @@ from inspect import isfunction
 import torchaudio
 from torchaudio.transforms import Spectrogram
 from utils.loss_function import SI_SDR_LOSS
+from model.main_model import moving_average_decompose
 
 def structure_loss(config, pred, gt):
     t = config.get("train", config)
@@ -51,7 +52,13 @@ class ResShift(nn.Module):
 
         self.signal_scale = config_diff.get("signal_scale", 1.0)
 
-        self.eta_schedule, self.alpha_schedule = self.get_eta_schedule(self.num_steps) 
+        # optional trend/periodic decomposition (same helper/semantics as
+        # FlowMatching in main_model.py): "none" (default) is a no-op.
+        self.component = config_diff.get("component", "none")
+        assert self.component in ("none", "trend", "periodic")
+        self.component_kernel_size = int(config_diff.get("component_kernel_size", 51))
+
+        self.eta_schedule, self.alpha_schedule = self.get_eta_schedule(self.num_steps)
         
     def get_eta_schedule(self, num_steps, eta_min=1e-4, eta_max=1.0, schedule="linear", p=0.8):
         """
@@ -114,6 +121,12 @@ class ResShift(nn.Module):
         elif schedule == "const":
             return torch.full((num_steps,), kappa_min).to(self.device)
 
+    def _apply_component(self, x):
+        if self.component == "none":
+            return x
+        trend = moving_average_decompose(x, self.component_kernel_size)
+        return trend if self.component == "trend" else x - trend
+
     def resshift_compute_mu_xt(self, x_t, x0_pred, eta_t, eta_t_prev):
         alpha_t = eta_t - eta_t_prev
         mu_t = (eta_t_prev / (eta_t + 1e-8)) * x_t + (alpha_t / (eta_t + 1e-8)) * x0_pred
@@ -129,14 +142,15 @@ class ResShift(nn.Module):
 
     @torch.no_grad()
     def resshift_sample_loop(self, y0):
+        y0 = self._apply_component(y0)
         B, C, L = y0.shape
         eta_schedule, alpha_schedule = self.eta_schedule, self.alpha_schedule
         eta_T = self.eta_schedule[-1]
         kappa_T = self.kappa_schedule[-1]
         x_t = y0 + kappa_T * (eta_T ** 0.5) * torch.randn_like(y0) * self.signal_scale # start from noisy LR
         for t in reversed(range(1, self.num_steps)):
-            eta_t = eta_schedule[t]
-            eta_t_prev = eta_schedule[t - 1]
+            eta_t = eta_schedule[t].expand(B, 1, 1)
+            eta_t_prev = eta_schedule[t - 1].expand(B, 1, 1)
             x_t = self.resshift_p_sample(x_t, y0, eta_t, eta_t_prev, t)
         return x_t
 
@@ -165,6 +179,8 @@ class ResShift(nn.Module):
         return x0 + eta_t * residual + kappa * (eta_t ** 0.5) * noise
     
     def resshift_p_losses(self, x0, y0, eta_t=None, kappa=1.0, noise=None):
+        x0 = self._apply_component(x0)
+        y0 = self._apply_component(y0)
         B, C, L = x0.shape
 
         if eta_t is None:

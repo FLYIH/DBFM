@@ -13,6 +13,9 @@ from flow_matching.path import CondOTProbPath
 from flow_matching.solver import ODESolver
 from flow_matching.utils import ModelWrapper
 
+from model.denoising_model_small import Conv1d
+from utils.loss_function import SI_SDR_LOSS  # reused for x0-domain loss, same as ResShift
+
 
 #####################################################################
 def exists(x):
@@ -33,14 +36,55 @@ def moving_average_decompose(x, kernel_size):
     x_padded = F.pad(x, (pad_left, pad_right), mode='replicate')
     return F.avg_pool1d(x_padded, kernel_size=kernel_size, stride=1)
 
+class ITFAlign(nn.Module):
+    """Lightweight learned refinement of the (optionally trend/periodic-decomposed)
+    condition y0, approximating the SRT paper's Implicit Time Function (ITF)
+    without touching the dataloader's low-res sample extraction. Applied after
+    component decomposition, so each of the two independently-trained
+    trend/periodic branches learns its own component-specific alignment,
+    mirroring how the paper's ITF operates on ls/lτ separately rather than on
+    the undecomposed condition. Trained end-to-end via the flow-matching loss
+    (no separate loss needed)."""
+    def __init__(self, channels=12, hidden=32, kernel_size=9):
+        super().__init__()
+        self.net = nn.Sequential(
+            Conv1d(channels, hidden, kernel_size, padding=kernel_size // 2, padding_mode='reflect'),
+            nn.LeakyReLU(0.2),
+            Conv1d(hidden, hidden, kernel_size, padding=kernel_size // 2, padding_mode='reflect'),
+            nn.LeakyReLU(0.2),
+            Conv1d(hidden, channels, kernel_size, padding=kernel_size // 2, padding_mode='reflect'),
+        )
+
+    def forward(self, y0):
+        return y0 + self.net(y0)
+
 class VelocityWrapper(ModelWrapper):
-    """Adapts base_model(x, cond, t) to the (x, t, **extras) signature ODESolver expects."""
+    """Adapts base_model(x, cond, t) to the (x, t, **extras) signature ODESolver expects.
+
+    Handles both parameterizations:
+      - "velocity": model directly outputs v_pred, pass through.
+      - "x0": model outputs x0_pred (= raw_out + y0, ResShift-style); convert to
+        velocity via v = (x0_pred - x_t) / (1 - t), with t clamped away from 1
+        to avoid the division blowing up near the end of the path.
+    """
+    def __init__(self, model, parameterization="velocity", t_eps=1e-3):
+        super().__init__(model)
+        self.parameterization = parameterization
+        self.t_eps = t_eps
+
     def forward(self, x, t, y0, **extras):
         # torchdiffeq calls with a scalar t shared across the batch; base_model's
         # positional encoding expects one t value per batch element, as in the
         # original hand-rolled loop's torch.full((B,), ...).
         if t.dim() == 0:
             t = t.expand(x.shape[0])
+
+        if self.parameterization == "x0":
+            t_safe = torch.clamp(t, max=1.0 - self.t_eps)
+            x0_pred = self.model(x, y0, t) + y0
+            denom = (1.0 - t_safe).view(-1, *([1] * (x.dim() - 1)))
+            return (x0_pred - x) / denom
+
         return self.model(x, y0, t)
 
 class FlowMatching(nn.Module):
@@ -51,11 +95,15 @@ class FlowMatching(nn.Module):
         X_0 (source) = y0 + sigma_min * noise
         X_1 (target) = x0
         X_t = (1 - t) * X_0 + t * X_1,  t in [0, 1]
-    The base_model predicts the velocity dX_t/dt directly (standard flow_matching
-    convention, e.g. CondOTProbPath's own docstring example: mse_loss(path_sample.dx_t,
-    model(x_t, t))). Sampling is delegated to flow_matching's own ODESolver instead of
-    a hand-rolled loop, so the integration method/step size follow the library's
-    conventions (torchdiffeq under the hood).
+    The base_model predicts the velocity dX_t/dt directly by default (standard
+    flow_matching convention, e.g. CondOTProbPath's own docstring example:
+    mse_loss(path_sample.dx_t, model(x_t, t))), or can instead predict x0 directly
+    (config: diffusion.parameterization = "x0", ResShift-style x0_pred = model(...)
+    + y0, loss in signal space) — see ITFAlign/VelocityWrapper for how the two
+    parameterizations interact with the rest of the pipeline. Sampling is delegated
+    to flow_matching's own ODESolver instead of a hand-rolled loop, so the
+    integration method/step size follow the library's conventions (torchdiffeq
+    under the hood).
     """
     def __init__(self, base_model, config, device, conditional=True):
         super().__init__()
@@ -72,8 +120,8 @@ class FlowMatching(nn.Module):
         self.ode_method = config_diff.get("ode_method", "euler")
 
         # self-correcting sampler: at each step, re-derive the implied clean-signal
-        # estimate x1_pred from the current velocity prediction and re-anchor the next
-        # state to the straight line between the *original* source x_init and x1_pred,
+        # estimate x1_pred and take a *local* DDIM/posterior-mean-style step from the
+        # *current* x_t toward x1_pred (fraction (t_next-t_cur)/(1-t_cur) of the way),
         # instead of naively extrapolating the (possibly locally-inaccurate) velocity.
         # Same NFE budget as plain Euler (one model call per step).
         self.self_correct = bool(config_diff.get("self_correct", False))
@@ -86,6 +134,16 @@ class FlowMatching(nn.Module):
         assert self.component in ("none", "trend", "periodic")
         self.component_kernel_size = int(config_diff.get("component_kernel_size", 51))
 
+        # optional lightweight ITF-style learned refinement of y0 (see ITFAlign
+        # docstring); "False" (default) is a no-op, self.itf isn't even built.
+        self.use_itf = bool(config_diff.get("use_itf", False))
+        self.itf_channels = int(config_diff.get("itf_channels", 12))
+        if self.use_itf:
+            # train.py/inference.py don't call .to(device) on the FlowMatching
+            # wrapper itself (only on base_model), so this submodule must be
+            # placed on-device explicitly here.
+            self.itf = ITFAlign(channels=self.itf_channels).to(device)
+
         # training-time distribution for t: "uniform" (default) or "lognorm", which
         # concentrates samples around the mid-path region (sigmoid of a Gaussian, as in
         # RFMSR/SD3) instead of spreading them evenly over [0, 1].
@@ -95,6 +153,20 @@ class FlowMatching(nn.Module):
 
         # velocity loss type: "mse" (default) or "l1"
         self.loss_type = config_diff.get("loss_type", "mse")
+
+        # output parameterization: "velocity" (default, original behavior) predicts
+        # dX_t/dt directly; "x0" predicts the clean signal directly (ResShift-style
+        # x0_pred = model(...) + y0) and trains/evaluates the loss in signal space
+        # (optionally + SI-SDR), converting to velocity only where the ODE solver
+        # needs it (VelocityWrapper). Equivalent up to a 1/(1-t) reweighting of the
+        # velocity loss; since that blows up as t->1, t is clamped to [0, 1-t_eps]
+        # everywhere (training and sampling) whenever this mode is on.
+        self.parameterization = config_diff.get("parameterization", "velocity")
+        assert self.parameterization in ("velocity", "x0")
+        self.t_eps = float(config_diff.get("t_eps", 1e-3))
+        # weight on the SI-SDR term when using x0-domain loss (mirrors ResShift's
+        # structure_loss: l1 + 0.01 * sisdr). Only used when parameterization="x0".
+        self.sisdr_weight = float(config_diff.get("sisdr_weight", 0.01))
 
         self.path = CondOTProbPath()
 
@@ -107,8 +179,15 @@ class FlowMatching(nn.Module):
     def _sample_t(self, B, device):
         if self.time_dist == "lognorm":
             rnd = torch.randn(B, device=device)
-            return torch.sigmoid(rnd * self.lognorm_sigma + self.lognorm_mu)
-        return torch.rand(B, device=device)
+            t = torch.sigmoid(rnd * self.lognorm_sigma + self.lognorm_mu)
+        else:
+            t = torch.rand(B, device=device)
+
+        if self.parameterization == "x0":
+            # keep t away from 1 so (x0 - x_t)/(1-t) never explodes, and so the
+            # model always sees a well-posed target during training too
+            t = torch.clamp(t, max=1.0 - self.t_eps)
+        return t
 
     def flow_matching_q_sample(self, x0, y0, t, noise=None):
         """
@@ -123,9 +202,25 @@ class FlowMatching(nn.Module):
         x_source = y0 + self.sigma_min * noise
         return self.path.sample(x_0=x_source, x_1=x0, t=t)
 
+    def _velocity_loss(self, v_pred, v_target):
+        if self.loss_type == "l1":
+            return F.l1_loss(v_pred, v_target)
+        return F.mse_loss(v_pred, v_target)
+
+    def _x0_loss(self, x0_pred, x0):
+        if self.loss_type == "l1":
+            base = F.l1_loss(x0_pred, x0)
+        else:
+            base = F.mse_loss(x0_pred, x0)
+        if self.sisdr_weight > 0:
+            base = base + self.sisdr_weight * SI_SDR_LOSS(x0_pred, x0)
+        return base
+
     def flow_matching_p_losses(self, x0, y0, t=None, noise=None):
         x0 = self._apply_component(x0)
         y0 = self._apply_component(y0)
+        if self.use_itf:
+            y0 = self.itf(y0)
         B, C, L = x0.shape
 
         if t is None:
@@ -133,14 +228,20 @@ class FlowMatching(nn.Module):
 
         path_sample = self.flow_matching_q_sample(x0, y0, t, noise=noise)
 
+        if self.parameterization == "x0":
+            # model predicts a residual added to y0, exactly like ResShift's
+            # x0_pred = model(x_t, y0, eta_t) + y0
+            x0_pred = self.model(path_sample.x_t, y0, t) + y0
+            return self._x0_loss(x0_pred, x0)
+
         v_pred = self.model(path_sample.x_t, y0, t)
-        if self.loss_type == "l1":
-            return F.l1_loss(v_pred, path_sample.dx_t)
-        return F.mse_loss(v_pred, path_sample.dx_t)
+        return self._velocity_loss(v_pred, path_sample.dx_t)
 
     @torch.no_grad()
     def flow_matching_sample_loop(self, y0):
         y0 = self._apply_component(y0)
+        if self.use_itf:
+            y0 = self.itf(y0)
         x_init = y0 + self.sigma_min * torch.randn_like(y0)  # start from noisy condition at t=0
 
         if self.self_correct:
@@ -149,26 +250,40 @@ class FlowMatching(nn.Module):
         # ODESolver subclasses nn.Module; built locally (not as a self.* attribute) so it
         # doesn't get auto-registered as a submodule and duplicate self.model's params
         # under a "solver.*" prefix in state_dict(), which would break existing checkpoints.
-        solver = ODESolver(velocity_model=VelocityWrapper(self.model))
+        solver = ODESolver(
+            velocity_model=VelocityWrapper(
+                self.model, parameterization=self.parameterization, t_eps=self.t_eps
+            )
+        )
+        t_end = 1.0 - self.t_eps if self.parameterization == "x0" else 1.0
         return solver.sample(
             x_init=x_init,
             step_size=1.0 / self.num_steps,
             method=self.ode_method,
-            time_grid=torch.tensor([0.0, 1.0], device=y0.device),
+            time_grid=torch.tensor([0.0, t_end], device=y0.device),
             y0=y0,
         )
 
     @torch.no_grad()
     def _self_correcting_sample_loop(self, x_init, y0):
         B = y0.shape[0]
-        ts = torch.linspace(0.0, 1.0, self.num_steps + 1, device=y0.device)
+        t_max = 1.0 - self.t_eps if self.parameterization == "x0" else 1.0
+        ts = torch.linspace(0.0, t_max, self.num_steps + 1, device=y0.device)
         x_t = x_init
         for i in range(self.num_steps):
             t_cur = ts[i].expand(B)
-            v_pred = self.model(x_t, y0, t_cur)
-            x1_pred = x_t + (1.0 - ts[i]) * v_pred  # implied clean-signal estimate
+            if self.parameterization == "x0":
+                x1_pred = self.model(x_t, y0, t_cur) + y0
+            else:
+                v_pred = self.model(x_t, y0, t_cur)
+                x1_pred = x_t + (1.0 - ts[i]) * v_pred  # implied clean-signal estimate
             t_next = ts[i + 1]
-            x_t = (1.0 - t_next) * x_init + t_next * x1_pred
+            # local step from the *current* x_t toward x1_pred, covering the fraction
+            # of the remaining distance-to-go implied by (t_next-t_cur)/(1-t_cur) --
+            # DDIM/posterior-mean style, unlike re-anchoring to the original x_init.
+            step_frac = ((t_next - ts[i]) / (1.0 - ts[i])).expand(B)
+            step_frac = step_frac.view(B, *([1] * (x_t.dim() - 1)))
+            x_t = x_t + step_frac * (x1_pred - x_t)
         return x_t
 
     @torch.no_grad()
