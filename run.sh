@@ -11,7 +11,7 @@ python inference.py \
 
 python evaluate.py \
     --gt_index ./dataset_index/test.txt \
-    --pd_path ./sr_signal_sigma_periodic00502/ \
+    --pd_path ./sr_signal_colored_noise/ \
     --out_csv ./FM.csv
 
 
@@ -55,16 +55,37 @@ python inference.py \
     --shots 10 --batch_size 32 --mode ptbxl --gpu 3
 
 # sigma_min change
-python train.py --gpu 4 --pth_name FM_l1_trend_sigma04.pth    --component trend    --component_kernel_size 51 --sigma_min 0.4
-python train.py --gpu 5 --pth_name FM_l1_periodic_sigma04.pth --component periodic --component_kernel_size 51 --sigma_min 0.4
+python train.py --gpu 4 --pth_name FM_l1_trend_sigma005.pth    --component trend    --component_kernel_size 51 --sigma_min 0.05
+python train.py --gpu 5 --pth_name FM_l1_periodic_sigma02.pth --component periodic --component_kernel_size 51 --sigma_min 0.2
 
 python inference.py \
-    --pth_path   ./model_pth/FM_l1_trend_k51.pth        --component   trend    --sigma_min 0.05 \
-    --pth_path_2 ./model_pth/FM_l1_periodic_sigma02.pth --component_2 periodic --sigma_min 0.2 \
+    --pth_path   ./model_pth/FM_l1_trend_k51_best50.pth        --component   trend    --sigma_min 0.05 \
+    --pth_path_2 ./model_pth/FM_l1_periodic_sigma02_best50.pth --component_2 periodic --sigma_min 0.2 \
     --component_kernel_size 51 --num_steps 1 \
     --save_path ./sr_signal_sigma_periodic00502/ --shots 10 --batch_size 32 --mode ptbxl --gpu 6
 
-# sigma_min 0.5
+# color
+python train.py --gpu 4 --pth_name FM_l1_trend_colored.pth    --component trend    --component_kernel_size 51 --sigma_min 0.05 --colored_noise
+python train.py --gpu 5 --pth_name FM_l1_periodic_colored.pth --component periodic --component_kernel_size 51 --sigma_min 0.2  --colored_noise
+
+python inference.py \
+    --pth_path   ./model_pth/FM_l1_trend_colored.pth    --component   trend    --sigma_min 0.05 \
+    --pth_path_2 ./model_pth/FM_l1_periodic_colored.pth --component_2 periodic --sigma_min_2 0.2 \
+    --component_kernel_size 51 --num_steps 1 --colored_noise \
+    --save_path ./sr_signal_colored_noise/ --shots 10 --batch_size 32 --mode ptbxl --gpu 6
+
+# noise kernel size
+python train.py --gpu 3 --pth_name FM_l1_periodic_colored_k20.pth \
+    --component periodic --component_kernel_size 51 --sigma_min 0.2 \
+    --colored_noise --noise_kernel_size 20
+
+python inference.py \
+    --pth_path   ./model_pth/FM_l1_trend_colored.pth        --component   trend    --sigma_min 0.05 \
+    --pth_path_2 ./model_pth/FM_l1_periodic_colored_k20.pth --component_2 periodic --sigma_min_2 0.2 \
+    --noise_kernel_size_2 20 \
+    --colored_noise --component_kernel_size 51 --num_steps 1 \
+    --save_path ./sr_signal_colored_k20/ --shots 10 --batch_size 32 --mode ptbxl --gpu 6
+
 
 # x0 added
 # python train.py --gpu 5 --pth_name FM_x0_trend.pth    --component trend    --component_kernel_size 51 --parameterization x0

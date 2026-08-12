@@ -122,6 +122,8 @@ if __name__ == '__main__':
     parser.add_argument('--t_eps', type=float, default=None, help='keeps t away from 1 for parameterization=x0 (overrides config/base.yaml)')
     parser.add_argument('--sisdr_weight', type=float, default=None, help='SI-SDR term weight for parameterization=x0 (overrides config/base.yaml)')
     parser.add_argument('--sigma_min', type=float, default=None, help='noise scale added to y0 to form the flow source distribution X_0 (overrides config/base.yaml)')
+    parser.add_argument('--colored_noise', action='store_true', help='shape source noise spectrum to match component (low-pass for trend, high-pass for periodic) instead of white noise')
+    parser.add_argument('--noise_kernel_size', type=int, default=None, help='cutoff for --colored_noise, independent from --component_kernel_size (overrides config/base.yaml)')
     args = parser.parse_args()
 
     os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
@@ -144,6 +146,10 @@ if __name__ == '__main__':
         config['diffusion']['sisdr_weight'] = args.sisdr_weight
     if args.sigma_min is not None:
         config['diffusion']['sigma_min'] = args.sigma_min
+    if args.colored_noise:
+        config['diffusion']['colored_noise'] = True
+    if args.noise_kernel_size is not None:
+        config['diffusion']['noise_kernel_size'] = args.noise_kernel_size
     opt = config["train"]
     # ---- build models ----
     base_model = ConditionalModel(config['train']['feats']).to(device)

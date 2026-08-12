@@ -43,6 +43,9 @@ if __name__ == '__main__':
     parser.add_argument('--pth_path_2', type=str, default=None, help='second checkpoint to sum with --pth_path (e.g. the periodic branch when --pth_path/--component is the trend branch)')
     parser.add_argument('--component_2', type=str, default=None, choices=['none', 'trend', 'periodic'], help='component for --pth_path_2; required if --pth_path_2 is set, and must differ from --component')
     parser.add_argument('--sigma_min_2', type=float, default=None, help='sigma_min for --pth_path_2, if it was trained with a different value than --sigma_min; defaults to --sigma_min when unset')
+    parser.add_argument('--colored_noise', action='store_true', help='shape source noise spectrum to match component (low-pass for trend, high-pass for periodic); must match training')
+    parser.add_argument('--noise_kernel_size', type=int, default=None, help='cutoff for --colored_noise, independent from --component_kernel_size; must match training when set')
+    parser.add_argument('--noise_kernel_size_2', type=int, default=None, help='noise_kernel_size for --pth_path_2, if it was trained with a different value than --noise_kernel_size; defaults to --noise_kernel_size when unset')
     # Inference
     parser.add_argument('--shots', type=int, default=10, help='number of shots for multi-shot ensemble')
     parser.add_argument('--batch_size', type=int, default=32, help='number of signals processed per GPU batch')
@@ -73,7 +76,10 @@ if __name__ == '__main__':
         'use_itf': opt.use_itf,
         'parameterization': opt.parameterization,
         't_eps': opt.t_eps,
+        'colored_noise': opt.colored_noise,
     }
+    if opt.noise_kernel_size is not None:
+        diff_cfg['noise_kernel_size'] = opt.noise_kernel_size
 
     if opt.pth_path_2 is not None:
         assert opt.component_2 is not None, "--component_2 is required when --pth_path_2 is set"
@@ -87,6 +93,8 @@ if __name__ == '__main__':
         diff_cfg_2 = {**diff_cfg, 'component': opt.component_2}
         if opt.sigma_min_2 is not None:
             diff_cfg_2['sigma_min'] = opt.sigma_min_2
+        if opt.noise_kernel_size_2 is not None:
+            diff_cfg_2['noise_kernel_size'] = opt.noise_kernel_size_2
         model_2 = _load_flow_matching_model(opt.pth_path_2, opt.feats, diff_cfg_2, device)
 
     ### save_path ###

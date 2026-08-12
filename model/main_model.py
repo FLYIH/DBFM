@@ -36,6 +36,18 @@ def moving_average_decompose(x, kernel_size):
     x_padded = F.pad(x, (pad_left, pad_right), mode='replicate')
     return F.avg_pool1d(x_padded, kernel_size=kernel_size, stride=1)
 
+def colored_noise(x, kernel_size, band):
+    """Band-limited unit-variance noise, reusing moving_average_decompose as a
+    low-pass filter so the noise's spectral content matches what a given
+    component actually needs: band="low" keeps only the smoothed component
+    (matches "trend"), band="high" keeps the residual (matches "periodic").
+    Renormalized to unit variance so sigma_min keeps the same meaning
+    regardless of band -- only the spectral shape changes, not the energy."""
+    white = torch.randn_like(x)
+    low = moving_average_decompose(white, kernel_size)
+    colored = low if band == "low" else white - low
+    return colored / colored.std()
+
 class ITFAlign(nn.Module):
     """Lightweight learned refinement of the (optionally trend/periodic-decomposed)
     condition y0, approximating the SRT paper's Implicit Time Function (ITF)
@@ -134,6 +146,21 @@ class FlowMatching(nn.Module):
         assert self.component in ("none", "trend", "periodic")
         self.component_kernel_size = int(config_diff.get("component_kernel_size", 51))
 
+        # optional: shape the source noise's spectrum to match the component
+        # being generated (low-pass for "trend", high-pass for "periodic")
+        # instead of plain white noise, reusing moving_average_decompose as the
+        # filter. "False" (default) is a no-op -- always white noise, exactly
+        # matching behavior before this option existed. Only meaningful when
+        # component != "none".
+        self.colored_noise = bool(config_diff.get("colored_noise", False))
+        # cutoff for the noise coloring filter, independent from component_kernel_size
+        # (which was chosen for QRS-width reasons on the *signal* split). Defaults to
+        # component_kernel_size for backward compatibility; set based on the actual
+        # downsampling Nyquist cutoff instead: kernel_size ~= sample_rate / cutoff_hz,
+        # where cutoff_hz = (sample_rate / downsample_rate) / 2 is the highest frequency
+        # the LR signal can represent.
+        self.noise_kernel_size = int(config_diff.get("noise_kernel_size", self.component_kernel_size))
+
         # optional lightweight ITF-style learned refinement of y0 (see ITFAlign
         # docstring); "False" (default) is a no-op, self.itf isn't even built.
         self.use_itf = bool(config_diff.get("use_itf", False))
@@ -176,6 +203,12 @@ class FlowMatching(nn.Module):
         trend = moving_average_decompose(x, self.component_kernel_size)
         return trend if self.component == "trend" else x - trend
 
+    def _sample_noise(self, x):
+        if self.colored_noise and self.component in ("trend", "periodic"):
+            band = "low" if self.component == "trend" else "high"
+            return colored_noise(x, self.noise_kernel_size, band)
+        return torch.randn_like(x)
+
     def _sample_t(self, B, device):
         if self.time_dist == "lognorm":
             rnd = torch.randn(B, device=device)
@@ -198,7 +231,7 @@ class FlowMatching(nn.Module):
         y0: degraded condition
         t: [B] in [0, 1]
         """
-        noise = default(noise, lambda: torch.randn_like(x0))
+        noise = default(noise, lambda: self._sample_noise(x0))
         x_source = y0 + self.sigma_min * noise
         return self.path.sample(x_0=x_source, x_1=x0, t=t)
 
@@ -242,7 +275,7 @@ class FlowMatching(nn.Module):
         y0 = self._apply_component(y0)
         if self.use_itf:
             y0 = self.itf(y0)
-        x_init = y0 + self.sigma_min * torch.randn_like(y0)  # start from noisy condition at t=0
+        x_init = y0 + self.sigma_min * self._sample_noise(y0)  # start from noisy condition at t=0
 
         if self.self_correct:
             return self._self_correcting_sample_loop(x_init, y0)
@@ -296,8 +329,8 @@ class FlowMatching(nn.Module):
 
     def forward(self, x0, y0, *args, **kwargs):
         return self.flow_matching_p_losses(x0, y0, *args, **kwargs)
-    
-    
+
+
 class EMA(object):
     def __init__(self, mu=0.999):
         self.mu = mu

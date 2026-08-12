@@ -37,3 +37,5 @@ diffusion:
   parameterization: velocity    # "velocity" (original behavior) | "x0" (ResShift-style x0 head + signal-domain loss)
   t_eps: 1.0e-3                  # keeps t away from 1 so 1/(1-t) never blows up; only matters when parameterization=x0
   sisdr_weight: 0.0              # weight on SI-SDR term in the x0-domain loss (0 = pure L1/MSE, matches other FM variants); only used when parameterization=x0. Set >0 (e.g. 0.01, mirrors ResShift's structure_loss) to test later as a separate ablation.
+  colored_noise: false           # shape source noise spectrum to match component: low-pass for "trend", high-pass for "periodic" (reuses moving_average_decompose); only matters when component != "none"
+  # noise_kernel_size: 20         # (commented out -> falls back to component_kernel_size) cutoff for --colored_noise, chosen from the LR signal's Nyquist: kernel_size ~= sample_rate / ((sample_rate/downsample_rate)/2). For sample_rate=500, downsample_rate=10 -> LR Nyquist=25Hz -> kernel_size ~= 500/25 = 20
