@@ -105,12 +105,9 @@ def collect_trajectory(fm_model, y0, device):
     corresponding np.array of time values.
     """
     y0 = fm_model._apply_component(y0)
-    if fm_model.use_itf:
-        y0 = fm_model.itf(y0)
 
     x_init = y0 + fm_model.sigma_min * torch.randn_like(y0)
-    t_end = 1.0 - fm_model.t_eps if fm_model.parameterization == "x0" else 1.0
-    ts = torch.linspace(0.0, t_end, fm_model.num_steps + 1, device=device)
+    ts = torch.linspace(0.0, 1.0, fm_model.num_steps + 1, device=device)
 
     traj = [x_init.clone()]
     x_t = x_init
@@ -118,12 +115,7 @@ def collect_trajectory(fm_model, y0, device):
 
     for i in range(fm_model.num_steps):
         t_cur = ts[i].expand(B)
-        if fm_model.parameterization == "x0":
-            x0_pred = fm_model.model(x_t, y0, t_cur) + y0
-            denom = max(1.0 - ts[i].item(), fm_model.t_eps)
-            v_pred = (x0_pred - x_t) / denom
-        else:
-            v_pred = fm_model.model(x_t, y0, t_cur)
+        v_pred = fm_model.model(x_t, y0, t_cur)
 
         dt = (ts[i + 1] - ts[i]).item()
         x_t = x_t + v_pred * dt
@@ -227,9 +219,6 @@ if __name__ == '__main__':
     parser.add_argument('--ode_method', type=str, default='euler')
     parser.add_argument('--component', type=str, default='none', choices=['none', 'trend', 'periodic'])
     parser.add_argument('--component_kernel_size', type=int, default=51)
-    parser.add_argument('--use_itf', action='store_true')
-    parser.add_argument('--parameterization', type=str, default='velocity', choices=['velocity', 'x0'])
-    parser.add_argument('--t_eps', type=float, default=1e-3)
     # diagnostic-specific
     parser.add_argument('--n_examples', type=int, default=8)
     parser.add_argument('--pick', type=str, default='snr_extremes', choices=['first', 'snr_extremes'])
@@ -255,12 +244,8 @@ if __name__ == '__main__':
         'num_steps': opt.num_steps,
         'sigma_min': opt.sigma_min,
         'ode_method': opt.ode_method,
-        'self_correct': False,  # diagnostic wants the raw ODE path, not the re-anchored one
         'component': opt.component,
         'component_kernel_size': opt.component_kernel_size,
-        'use_itf': opt.use_itf,
-        'parameterization': opt.parameterization,
-        't_eps': opt.t_eps,
     }
 
     if opt.pth_path_2 is not None:

@@ -1,4 +1,4 @@
-import os, argparse
+import os, csv, argparse
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -12,14 +12,14 @@ from wfdb import processing
 
 def calculate_snr(gt_signal, pred_signal):
     noise = gt_signal - pred_signal
-    signal_power = np.sum(pred_signal**2)
+    signal_power = np.sum(gt_signal**2)
     noise_power = np.sum(noise**2)
     snr = 10 * np.log10(signal_power/noise_power)
     return snr
 
 def calculate_psnr(gt_signal, pred_signal):
     mse = np.mean((gt_signal - pred_signal)**2) + 1e-10
-    max_signal = np.max(pred_signal)
+    max_signal = np.max(gt_signal)
     psnr = 10 * np.log10((max_signal**2)/mse)
     return psnr
 
@@ -42,11 +42,13 @@ if __name__ == '__main__':
     parser.add_argument('--gt', type=str, default='./dataset_index/test.txt')
     parser.add_argument('--pd', type=str, default='./sr_signal/')
     parser.add_argument('--save', type=str, default='./evaluation_results/result.txt')
+    parser.add_argument('--out_csv', type=str, default='./fm_no_color_chapman.csv')
     args = parser.parse_args()
     ### path of testing signals and ground truth ###
     gt_index = args.gt
     pd_path = args.pd
     save_path = args.save
+    out_csv = args.out_csv
     ###############################################
     
     ### find image with 'png' image and sorting ###
@@ -96,6 +98,7 @@ if __name__ == '__main__':
     psnr_list = []
     cos_list = []
     mad_list = []
+    rows = []
 
     ### calculate the average of dice, recall, precision value of all testing images ###
     for gt_path, pred_path in tqdm(pairs, desc='Evaluation', unit=' signal'):
@@ -155,6 +158,12 @@ if __name__ == '__main__':
         mad_list.append(mad_score)
         valid_cnt += 1
 
+        rows.append({
+            "id": id_from_gt(gt_path),
+            "MSE": mse_score, "RMSE": rmse_score, "SSIM": ssim_score,
+            "SNR": snr_score, "PSNR": psnr_score, "COS": cos_score, "MAD": mad_score
+        })
+
     print(f"valid={valid_cnt}, skipped={skipped}, total={len(pairs)}")
     ### record three value in five txt files ###
     average_mse  /= valid_cnt
@@ -183,3 +192,10 @@ if __name__ == '__main__':
         for k, (m, s) in metrics.items():
             f.write(f"{k}: {m:.6f} ± {s:.6f}\n")
     print(f"[Saved] {save_path}")
+
+    os.makedirs(os.path.dirname(out_csv) or ".", exist_ok=True)
+    with open(out_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["id", "MSE", "RMSE", "SSIM", "SNR", "PSNR", "COS", "MAD"])
+        w.writeheader()
+        w.writerows(rows)
+    print(f"[Saved] {out_csv}")

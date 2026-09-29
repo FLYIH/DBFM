@@ -143,7 +143,7 @@ class test_dataset:
         self.signals = validation_indexes
         self.target_len = opt['signal_length']
         self.down_sample = opt['downsample_rate']
-        csv_name = 'info.csv' if mode == 'train' else f'info_{mode}.csv'
+        csv_name = 'info.csv'
         self.mix_csv = pd.read_csv(opt['noise_dir']+csv_name)
         # Get the filename column in info.csv as a list
         self.csv_filename = self.mix_csv.filename.to_list()

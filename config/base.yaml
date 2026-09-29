@@ -26,16 +26,11 @@ train:
 diffusion:
   num_steps: 16       # number of Euler ODE steps used when sampling
   sigma_min: 0.05     # noise scale added to y0 to form the flow's source distribution X_0
-  time_dist: uniform  # training-time t distribution: "uniform" or "lognorm"
-  lognorm_mu: 0.0      # mean of the underlying Gaussian, only used when time_dist=lognorm
-  lognorm_sigma: 1.0   # std of the underlying Gaussian, only used when time_dist=lognorm
+  time_dist: uniform  # training-time t distribution: "uniform" | "power" (t=u^gamma, concentrates toward t=0) | "zero" (t always 0) | "lognorm" (SD3-style logit-normal) | "mixture_power" (50% t=0 + 50% t=u^gamma) -- "power"/"zero"/"mixture_power" close the train-inference gap for num_steps=1, which only ever queries the model at t=0
+  time_power_gamma: 2.0 # exponent for time_dist=power (t=u^gamma, u~U(0,1)); higher = more concentrated toward t=0
+  lognorm_mean: 0.0   # mean of underlying normal for time_dist=lognorm (t=sigmoid(x), x~N(mean,std))
+  lognorm_std: 1.0    # std of underlying normal for time_dist=lognorm
   loss_type: l1        # velocity loss: "mse" (FM-0, current baseline) or "l1" (FM-1)
   component: none              # "none" | "trend" | "periodic" — decompose x0/y0 before flow matching
   component_kernel_size: 51    # samples @ 500Hz (~100ms, ~QRS width); moving-average window for trend/periodic split
-  use_itf: false                # learned residual refinement of y0 (simplified ITF), applied before component split
-  itf_channels: 12              # channel count for the ITFAlign module, should match train.in_channels
-  parameterization: velocity    # "velocity" (original behavior) | "x0" (ResShift-style x0 head + signal-domain loss)
-  t_eps: 1.0e-3                  # keeps t away from 1 so 1/(1-t) never blows up; only matters when parameterization=x0
-  sisdr_weight: 0.0              # weight on SI-SDR term in the x0-domain loss (0 = pure L1/MSE, matches other FM variants); only used when parameterization=x0. Set >0 (e.g. 0.01, mirrors ResShift's structure_loss) to test later as a separate ablation.
   colored_noise: false           # shape source noise spectrum to match component: low-pass for "trend", high-pass for "periodic" (reuses moving_average_decompose); only matters when component != "none"
-  # noise_kernel_size: 20         # (commented out -> falls back to component_kernel_size) cutoff for --colored_noise, chosen from the LR signal's Nyquist: kernel_size ~= sample_rate / ((sample_rate/downsample_rate)/2). For sample_rate=500, downsample_rate=10 -> LR Nyquist=25Hz -> kernel_size ~= 500/25 = 20
