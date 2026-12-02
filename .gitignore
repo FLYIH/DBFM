@@ -5,26 +5,18 @@ __pycache__/
 *.pyd
 
 # Model checkpoints
-# model_pth/*.pths
+model_pth/
 
-# Dataset and output
+# Dataset index and outputs
+dataset_index/
 sr_signal/
-sr_figure/
+evaluation_results/
+*.csv
+!info.csv
 *.png
-*.txt
+!figs/*.png
 
 # IDE / OS generated files
 .vscode/
 .idea/
 .DS_Store
-
-model_pth/
-
-flow_matching/
-RFMSR/
-sr_signal_l1/
-sr_signal_sigma_periodic02/
-sr_signal_sigma_trend005_periodic02/
-sr_signal_mix_pow2_1/
-FM_l1.csv
-FM.csv

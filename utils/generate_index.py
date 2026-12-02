@@ -6,7 +6,9 @@ import wfdb
 
 ### Read csv file and write the corresponding train / validation / testing file names to txt files
 def generate(opt):
-    csv = pd.read_csv(opt['dataset_dir']+'ptbxl_database.csv', index_col='ecg_id')
+    for key in ('input_training_file', 'input_validation_file', 'input_testing_file', 'input_ecg_testing_file'):
+        os.makedirs(os.path.dirname(opt[key]) or '.', exist_ok=True)
+    csv =pd.read_csv(opt['dataset_dir']+'ptbxl_database.csv', index_col='ecg_id')
     train_fold = [1, 2, 3, 4, 5, 6, 7, 8]
     val_fold = [9]
     test_fold = [10]
@@ -52,3 +54,10 @@ def generate(opt):
 
     with open(opt['input_ecg_testing_file'], 'w', encoding='utf-8') as f:
         f.write('\n'.join(ecg_records))
+
+if __name__ == '__main__':
+    # python utils/generate_index.py  (run from the repo root)
+    import yaml
+    with open('config/base.yaml', 'r') as f:
+        generate(yaml.safe_load(f)['train'])
+    print('dataset_index/*.txt generated.')

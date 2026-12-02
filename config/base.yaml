@@ -1,6 +1,3 @@
-
-#type: args
-
 train:
   feats: 80
   epochs: 400
@@ -9,28 +6,21 @@ train:
   in_channels: 12
   signal_length: 5000
   sample_rate: 500
-  downsample_rate: 10
-  regenerate_index: False
-  train_save: ./model_pth/
-  dataset_dir: /data/member1/user_fanyi000/ptbxl/
-  noise_dir: /data/member1/user_fanyi000/nstdb/
-  ecg_dataset_dir: /data/member1/user_fanyi000/ecg/
-  input_training_file: /home/fanyi000/FM/dataset_index/train.txt
-  input_validation_file: /home/fanyi000/FM/dataset_index/val.txt
-  input_testing_file: /home/fanyi000/FM/dataset_index/test.txt
-  input_ecg_testing_file: /home/fanyi000/FM/dataset_index/ecg_test.txt
-  input_cpsc_testing_file: /home/fanyi000/FM/dataset_index/cpsc_test.txt 
-  input_code_testing_file: /home/fanyi000/FM/dataset_index/code_test.txt 
-  pth_path: /home/fanyi000/FM/model_pth/FM1.pth
-  mode: ptbxl
+  downsample_rate: 10           # 500Hz -> 50Hz LR input
+  regenerate_index: False       # set True once to rebuild dataset_index/*.txt (or run `python utils/generate_index.py`)
+  train_save: ./model_pth/      # checkpoints are saved here as <train_save>/<--pth_name>
+  dataset_dir: /path/to/ptb-xl/                 # PTB-XL root (contains ptbxl_database.csv)
+  noise_dir: /path/to/nstdb/                    # NSTDB root (with info.csv copied into it)
+  ecg_dataset_dir: /path/to/chapman-shaoxing/   # Chapman-Shaoxing root (contains RECORDS)
+  input_training_file: ./dataset_index/train.txt
+  input_validation_file: ./dataset_index/val.txt
+  input_testing_file: ./dataset_index/test.txt
+  input_ecg_testing_file: ./dataset_index/ecg_test.txt
 diffusion:
-  num_steps: 16       # number of Euler ODE steps used when sampling
-  sigma_min: 0.05     # noise scale added to y0 to form the flow's source distribution X_0
-  time_dist: uniform  # training-time t distribution: "uniform" | "power" (t=u^gamma, concentrates toward t=0) | "zero" (t always 0) | "lognorm" (SD3-style logit-normal) | "mixture_power" (50% t=0 + 50% t=u^gamma) -- "power"/"zero"/"mixture_power" close the train-inference gap for num_steps=1, which only ever queries the model at t=0
-  time_power_gamma: 2.0 # exponent for time_dist=power (t=u^gamma, u~U(0,1)); higher = more concentrated toward t=0
-  lognorm_mean: 0.0   # mean of underlying normal for time_dist=lognorm (t=sigmoid(x), x~N(mean,std))
-  lognorm_std: 1.0    # std of underlying normal for time_dist=lognorm
-  loss_type: l1        # velocity loss: "mse" (FM-0, current baseline) or "l1" (FM-1)
-  component: none              # "none" | "trend" | "periodic" — decompose x0/y0 before flow matching
-  component_kernel_size: 51    # samples @ 500Hz (~100ms, ~QRS width); moving-average window for trend/periodic split
-  colored_noise: false           # shape source noise spectrum to match component: low-pass for "trend", high-pass for "periodic" (reuses moving_average_decompose); only matters when component != "none"
+  num_steps: 1                  # Euler ODE steps used when sampling
+  sigma_min: 0.05               # source noise scale: X_0 = y0 + sigma_min * noise (DBFM: 0.05 low band, 0.2 high band)
+  time_dist: mixture_power      # training-time t distribution: "mixture_power" (50% t=0 + 50% t=u^gamma) | "power" (t=u^gamma) | "uniform" | "mixture_uniform" (50% t=0 + 50% t~U(0,1))
+  time_power_gamma: 2.0         # gamma for power / mixture_power; higher = more concentrated toward t=0
+  loss_type: l1                 # velocity loss: "l1" | "mse"
+  component: none               # "none" | "trend" (low band) | "periodic" (high band); set per branch via train.py --component
+  component_kernel_size: 51     # moving-average window (samples @ 500Hz) for the low/high band split

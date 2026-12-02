@@ -1,0 +1,24 @@
+# Install a CUDA build of PyTorch first (required by mamba-ssm), e.g.:
+#   pip install torch==2.2.2 --index-url https://download.pytorch.org/whl/cu121
+torch==2.2.2
+mamba-ssm==1.2.2
+triton==2.2.0
+einops==0.8.1
+flow_matching==1.0.10
+
+numpy==1.26.4
+scipy==1.13.1
+pandas==2.3.2
+h5py==3.14.0
+wfdb==4.3.0
+neurokit2==0.2.7
+scikit-image==0.24.0
+scikit-learn==1.6.1
+matplotlib==3.9.4
+PyYAML==6.0.2
+tqdm==4.67.1
+
+# model summaries / FLOPs
+torchinfo==1.8.0
+torch-summary==1.4.5
+thop==0.1.1.post2209072238

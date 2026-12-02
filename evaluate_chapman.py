@@ -42,7 +42,7 @@ if __name__ == '__main__':
     parser.add_argument('--gt', type=str, default='./dataset_index/test.txt')
     parser.add_argument('--pd', type=str, default='./sr_signal/')
     parser.add_argument('--save', type=str, default='./evaluation_results/result.txt')
-    parser.add_argument('--out_csv', type=str, default='./fm_no_color_chapman.csv')
+    parser.add_argument('--out_csv', type=str, default='./DBFM_chapman.csv', help='per-sample metrics output')
     args = parser.parse_args()
     ### path of testing signals and ground truth ###
     gt_index = args.gt

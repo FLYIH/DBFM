@@ -1,83 +1,58 @@
 import os, argparse
+import yaml
 import torch
 import numpy as np
-from model.main_model import FlowMatching, DiscriminativeResidual
+from model.main_model import FlowMatching
+from model.denoising_model_small import ConditionalModel
 from utils.dataloader import test_dataset, get_dataset_filelist, ecg_test_dataset
 from tqdm import tqdm
 import wfdb
 
-def _load_flow_matching_model(pth_path, feats, diff_cfg, device, discriminative=False, model_name='small'):
-    if model_name == 'half':
-        from model.denoising_model_half import ConditionalModel
-    elif model_name == 'lite':
-        from model.denoising_model_lite import ConditionalModel
-    elif model_name == 'single':
-        from model.denoising_model_single import ConditionalModel
-    else:
-        from model.denoising_model_small import ConditionalModel
-    base_model = ConditionalModel(feats).to(device)
-    model_cls = DiscriminativeResidual if discriminative else FlowMatching
-    model = model_cls(base_model, {'diffusion': diff_cfg}, device)
+with open("config/base.yaml", "r") as f:
+    CONFIG = yaml.safe_load(f)
+TRAIN_CFG = CONFIG["train"]
+
+def _load_flow_matching_model(pth_path, diff_cfg, device):
+    base_model = ConditionalModel(TRAIN_CFG['feats']).to(device)
+    model = FlowMatching(base_model, {'diffusion': diff_cfg}, device)
     model.load_state_dict(torch.load(pth_path))
     model.to(device).eval()
     return model
 
 if __name__ == '__main__':
+    # Defaults reproduce DBFM: low-band (trend) + high-band (periodic) branches,
+    # one Euler step each, single shot. Data paths come from config/base.yaml.
     parser = argparse.ArgumentParser()
-    # Model
     parser.add_argument('--gpu', type=str, default='0', help='CUDA_VISIBLE_DEVICES')
-    parser.add_argument('--model', type=str, default='small', choices=['small', 'half', 'lite', 'single'], help='backbone for --pth_path and --pth_path_2 (must match training)')
-    parser.add_argument('--feats', type=int, default=80)
-    parser.add_argument('--feats_2', type=int, default=None, help='channel width for --pth_path_2; defaults to --feats')
-    parser.add_argument('--pth_path', type=str, default='/home/fanyi000/FM/model_pth/FM-50.pth')
-    # Data
-    parser.add_argument('--downsample_rate', type=int, default=10, help='downsampling factor for LR signals')
-    parser.add_argument('--signal_length', type=int, default=5000)
-    parser.add_argument('--noise_dir', type=str, default='/data/member1/user_fanyi000/nstdb/')
-    parser.add_argument('--input_testing_file', type=str, default='/home/fanyi000/FM/dataset_index/test.txt')
-    parser.add_argument('--input_ecg_testing_file', type=str, default='/home/fanyi000/FM/dataset_index/ecg_test.txt')
-    parser.add_argument('--input_cpsc_testing_file', type=str, default='/home/fanyi000/FM/dataset_index/cpsc_test.txt')
-    parser.add_argument('--input_code_testing_file', type=str, default='/home/fanyi000/FM/dataset_index/code_test.txt')
-    parser.add_argument('--mode', type=str, default='test_clean', help='test, test_clean')
-    parser.add_argument('--save_path', type=str, default='./sr_signal_1/')
-    # Flow matching sampling
-    parser.add_argument('--num_steps', type=int, default=16)
-    parser.add_argument('--sigma_min', type=float, default=0.05)
-    parser.add_argument('--ode_method', type=str, default='euler', help='torchdiffeq ODE solver, e.g. euler, heun2, midpoint, rk4')
-    parser.add_argument('--component', type=str, default='none', choices=['none', 'trend', 'periodic'], help='decompose x0/y0 before flow matching')
-    parser.add_argument('--component_kernel_size', type=int, default=51, help='moving-average window (samples) for trend/periodic split; must match training and, if set, --pth_path_2')
-    parser.add_argument('--pth_path_2', type=str, default=None, help='second checkpoint to sum with --pth_path (e.g. the periodic branch when --pth_path/--component is the trend branch)')
-    parser.add_argument('--component_2', type=str, default=None, choices=['none', 'trend', 'periodic'], help='component for --pth_path_2; required if --pth_path_2 is set, and must differ from --component')
-    parser.add_argument('--sigma_min_2', type=float, default=None, help='sigma_min for --pth_path_2, if it was trained with a different value than --sigma_min; defaults to --sigma_min when unset')
-    parser.add_argument('--colored_noise', action='store_true', help='shape source noise spectrum to match component (low-pass for trend, high-pass for periodic); must match training')
-    parser.add_argument('--discriminative', action='store_true', help='load a non-flow-matching baseline checkpoint (trained via train_discriminative.py) instead of FlowMatching; applies to both --pth_path and --pth_path_2')
-    # Inference
-    parser.add_argument('--shots', type=int, default=10, help='number of shots for multi-shot ensemble')
+    parser.add_argument('--mode', type=str, default='ptbxl', choices=['ptbxl', 'test_ecg'], help='evaluation set: "ptbxl" = PTB-XL test fold (fold 10), "test_ecg" = Chapman-Shaoxing (no noise injection)')
+    parser.add_argument('--save_path', type=str, default='./sr_signal/', help='output directory for *_sr.npy files')
+    # Low-band (trend) branch
+    parser.add_argument('--pth_path', type=str, default='./model_pth/DBFM_trend.pth', help='checkpoint of the first branch')
+    parser.add_argument('--component', type=str, default='trend', choices=['none', 'trend', 'periodic'], help='component of the first branch')
+    parser.add_argument('--sigma_min', type=float, default=0.05, help='source noise scale of the first branch (must match training)')
+    # High-band (periodic) branch
+    parser.add_argument('--pth_path_2', type=str, default='./model_pth/DBFM_periodic.pth', help='checkpoint of the second branch, summed with the first; pass "none" for a single-branch model')
+    parser.add_argument('--component_2', type=str, default='periodic', choices=['none', 'trend', 'periodic'], help='component of the second branch; must differ from --component')
+    parser.add_argument('--sigma_min_2', type=float, default=0.2, help='source noise scale of the second branch (must match training)')
+    parser.add_argument('--component_kernel_size', type=int, default=CONFIG['diffusion']['component_kernel_size'], help='moving-average window for the trend/periodic split (must match training)')
+    # Sampling
+    parser.add_argument('--num_steps', type=int, default=1, help='Euler ODE steps per branch')
+    parser.add_argument('--shots', type=int, default=1, help='number of samples averaged per signal')
     parser.add_argument('--batch_size', type=int, default=32, help='number of signals processed per GPU batch')
     opt = parser.parse_args()
+    if opt.pth_path_2 is not None and opt.pth_path_2.lower() == 'none':
+        opt.pth_path_2 = None
 
     os.environ['CUDA_VISIBLE_DEVICES'] = opt.gpu
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # Build config dicts expected by FlowMatching and dataloader (both use dict-style access)
-    train_cfg = {
-        'feats': opt.feats,
-        'downsample_rate': opt.downsample_rate,
-        'signal_length': opt.signal_length,
-        'noise_dir': opt.noise_dir,
-        'input_testing_file': opt.input_testing_file,
-        'input_ecg_testing_file': opt.input_ecg_testing_file,
-        'input_cpsc_testing_file': opt.input_cpsc_testing_file,
-        'input_code_testing_file': opt.input_code_testing_file,
-        'mode': opt.mode,
-    }
+    train_cfg = {**TRAIN_CFG, 'mode': opt.mode}
     diff_cfg = {
         'num_steps': opt.num_steps,
         'sigma_min': opt.sigma_min,
-        'ode_method': opt.ode_method,
         'component': opt.component,
         'component_kernel_size': opt.component_kernel_size,
-        'colored_noise': opt.colored_noise,
     }
 
     if opt.pth_path_2 is not None:
@@ -85,14 +60,14 @@ if __name__ == '__main__':
         assert opt.component_2 != opt.component, "--component_2 must differ from --component (trend+periodic, not the same component twice)"
 
     ### set network(s) ###
-    model = _load_flow_matching_model(opt.pth_path, opt.feats, diff_cfg, device, discriminative=opt.discriminative, model_name=opt.model)
+    model = _load_flow_matching_model(opt.pth_path, diff_cfg, device)
 
     model_2 = None
     if opt.pth_path_2 is not None:
         diff_cfg_2 = {**diff_cfg, 'component': opt.component_2}
         if opt.sigma_min_2 is not None:
             diff_cfg_2['sigma_min'] = opt.sigma_min_2
-        model_2 = _load_flow_matching_model(opt.pth_path_2, opt.feats_2 or opt.feats, diff_cfg_2, device, discriminative=opt.discriminative, model_name=opt.model)
+        model_2 = _load_flow_matching_model(opt.pth_path_2, diff_cfg_2, device)
 
     ### save_path ###
     save_path = opt.save_path
@@ -108,9 +83,9 @@ if __name__ == '__main__':
 
     mode = opt.mode
     test_indexes = get_dataset_filelist(train_cfg, mode=mode)
-    if mode == "ptbxl" or mode == "cpsc" or mode == "chapman":
+    if mode == "ptbxl":
         test_dataset_inst = test_dataset(test_indexes, train_cfg, mode)
-    elif mode == "test_clean" or mode == "test_ecg" or "test_cpsc":
+    else:  # test_ecg
         test_dataset_inst = ecg_test_dataset(test_indexes, train_cfg)
     test_loader = torch.utils.data.DataLoader(test_dataset_inst, batch_size=opt.batch_size, shuffle=False, num_workers=4)
 
